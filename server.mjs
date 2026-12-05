@@ -29,6 +29,11 @@ CREATE INDEX IF NOT EXISTS act_lead ON activities(lead_id);
 ALTER TABLE units ADD COLUMN IF NOT EXISTS image BYTEA;
 ALTER TABLE units ADD COLUMN IF NOT EXISTS image_mime TEXT;
 ALTER TABLE units ADD COLUMN IF NOT EXISTS image_at BIGINT;
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS is_demo INTEGER DEFAULT 0;
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS demo_expires_at BIGINT;
+CREATE TABLE IF NOT EXISTS resets(token TEXT PRIMARY KEY, user_id BIGINT REFERENCES users(id), expires_at BIGINT, used INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS backups(id BIGSERIAL PRIMARY KEY, company_id BIGINT, created_at BIGINT, data JSONB);
+CREATE INDEX IF NOT EXISTS backups_co ON backups(company_id, created_at DESC);
 `);
 const STAGES = ['جديد', 'تم التواصل', 'معاينة', 'حجز', 'تعاقد', 'خسارة'];
 const SOURCES = ['فيسبوك', 'إنستجرام', 'واتساب', 'اتصال', 'معرض الوحدات', 'موقع', 'إحالة', 'أخرى'];
@@ -69,6 +74,7 @@ async function addLead(companyId, { name, phone, source, campaign = '', note = '
 }
 // auto-reassign leads nobody contacted within the SLA
 async function sweep() {
+  for (const d of await q('SELECT id FROM companies WHERE is_demo=1 AND slug<>? AND demo_expires_at IS NOT NULL AND demo_expires_at < ?', DEMO_SLUG, now())) await wipeCompany(d.id);
   for (const c of await q('SELECT * FROM companies')) {
     const n = (await q(`SELECT COUNT(*) n FROM users WHERE company_id=? AND active=1 AND role='sales'`, c.id))[0].n;
     if (n < 2) continue;
@@ -79,7 +85,7 @@ async function sweep() {
     }
   }
 }
-let lastSweep = 0; const lazySweep = async () => { if (Date.now() - lastSweep > 20000) { lastSweep = Date.now(); await sweep().catch(e => console.error('sweep', e.message)); } };
+let lastSweep = 0; const lazySweep = async () => { if (Date.now() - lastSweep > 20000) { lastSweep = Date.now(); await sweep().catch(e => console.error('sweep', e.message)); await lazySnapshot().catch(e => console.error('snap', e.message)); } };
 if (!process.env.VERCEL) setInterval(lazySweep, 30000);
 
 // ---------- http plumbing
@@ -149,7 +155,7 @@ const handler = async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const ip = req.headers['x-forwarded-for']?.split(',')[0] || req.socket.remoteAddress;
   const ck = parseCookies(req.headers.cookie);
-  const s = ck.sid && await one('SELECT u.*, c.name AS company_name, c.slug, c.sla_minutes, c.whatsapp FROM sessions s JOIN users u ON u.id=s.user_id JOIN companies c ON c.id=u.company_id WHERE s.token=? AND u.active=1', ck.sid);
+  const s = ck.sid && await one('SELECT u.*, c.name AS company_name, c.slug, c.sla_minutes, c.whatsapp, c.is_demo FROM sessions s JOIN users u ON u.id=s.user_id JOIN companies c ON c.id=u.company_id WHERE s.token=? AND u.active=1', ck.sid);
   const ctype = String(req.headers['content-type'] || '');
   const multipart = ctype.startsWith('multipart/form-data');
   const ctx = { req, res, url, ip, user: s || null, body: req.method === 'POST' && !multipart ? await readBody(req) : {}, multipart, ctype };
@@ -173,7 +179,7 @@ const opts = (arr, sel) => arr.map(x => `<option ${x === sel ? 'selected' : ''}>
 
 // ---------- auth
 route('GET', '/', async c => c.user ? c.redirect('/leads') : c.redirect('/login'));
-route('GET', '/login', async c => c.out(page('دخول', `<div class="card auth"><h1>تسجيل الدخول</h1>${c.url.searchParams.get('e') ? '<div class="err">الإيميل أو كلمة السر غلط</div>' : ''}<form method="post" action="/login"><label>الإيميل</label><input name="email" type="email" required><br><br><label>كلمة السر</label><input name="password" type="password" required><br><br><button>دخول</button> <a href="/signup">تسجيل شركة جديدة</a> · <a href="/forgot">نسيت كلمة السر</a></form>
+route('GET', '/login', async c => c.out(page('دخول', `<div class="card auth"><h1>تسجيل الدخول</h1>${c.url.searchParams.get('e') ? '<div class="err">الإيميل أو كلمة السر غلط</div>' : ''}${c.url.searchParams.get('r') ? '<div class="okb">اتغيرت كلمة السر، سجل دخول بالجديدة</div>' : ''}<form method="post" action="/login"><label>الإيميل</label><input name="email" type="email" required><br><br><label>كلمة السر</label><input name="password" type="password" required><br><br><button>دخول</button> <a href="/signup">تسجيل شركة جديدة</a> · <a href="/forgot">نسيت كلمة السر</a></form>
 <form method="post" action="/demo" style="margin-top:14px;border-top:1px solid var(--line);padding-top:14px"><button class="sec" style="width:100%">جرب ببيانات تجريبية</button><p class="m" style="color:var(--mut);margin:8px 0 0;font-size:12px">يفتحك على شركة نموذجية فيها وحدات وعملاء وسيلز جاهزين للتجربة</p></form></div>`)));
 route('POST', '/login', async c => {
   if (limited(c.ip, 'login', 10)) return c.out('محاولات كتير، استنى دقيقة', 429);
@@ -326,7 +332,7 @@ route('GET', '/s/:slug', async c => {
   const slug = c.url.pathname.split('/')[2]; const co = await one('SELECT * FROM companies WHERE slug=?', slug);
   if (!co) return c.out(page('غير موجود', '<div class="card">المعرض غير موجود</div>'), 404);
   const us = await q(`SELECT *, (image IS NOT NULL) AS has_img FROM units WHERE company_id=? AND published=1 AND status='متاح' ORDER BY id DESC`, co.id);
-  const isDemo = co.slug === DEMO_SLUG;
+  const isDemo = !!co.is_demo || co.slug === DEMO_SLUG;
   const sent = c.url.searchParams.get('sent'), err = c.url.searchParams.get('e');
   c.out(page(co.name + ' | وحدات متاحة', `<div class="pub" style="margin:-20px -16px 20px"><h1>${esc(co.name)}</h1><p>${isDemo ? 'نسخة تجريبية لعرض شكل النظام' : 'وحدات متاحة للبيع، سيب بياناتك ومستشارنا يتواصل معاك'}</p></div>${isDemo ? `<div style="background:#fff4d6;border:1px solid #f0d48a;color:#7a5200;padding:12px 14px;border-radius:10px;margin:0 0 16px;font-weight:600;line-height:1.7">دي نسخة تجريبية ببيانات وهمية لعرض شكل النظام فقط، ومش شركة عقارية حقيقية. الأسعار والوحدات والأسماء كلها افتراضية، والبيانات اللي بتتكتب هنا مش بتتسجل ولا حد بيتواصل معاك.</div>` : ''}${sent ? '<div class="okb">وصلنا طلبك، هنتواصل معاك قريب</div>' : ''}${err ? `<div class="err">${esc(err)}</div>` : ''}
 <div class="grid">${us.map(x => `<div class="card unit">${x.has_img ? `<img src="/u/${x.id}.jpg?v=${x.image_at || 0}" alt="${esc(x.title)}" style="width:100%;height:170px;object-fit:cover;border-radius:8px;margin-bottom:10px">` : ''}<h3>${esc(x.title)}</h3><div class="m" style="color:var(--mut)">${esc(x.project)} · ${esc(x.area)}</div><div class="price">${money(x.price)}</div><p>${x.bedrooms != null ? x.bedrooms + ' غرف · ' : ''}${x.sqm} م²${x.down_payment ? `<br>مقدم ${money(x.down_payment)}` : ''}${x.years ? ` · تقسيط ${x.years} سنين` : ''}${x.delivery ? `<br>الاستلام ${esc(x.delivery)}` : ''}</p>
@@ -335,7 +341,7 @@ ${isDemo ? '<p style="color:#7a5200;font-size:13px;margin:8px 0 0">التسجي�
 route('POST', '/s/:slug/inquiry', async c => {
   const slug = c.url.pathname.split('/')[2]; const co = await one('SELECT * FROM companies WHERE slug=?', slug); if (!co) return c.out('غير موجود', 404);
   const back = (k, v) => c.redirect(`/s/${slug}?${k}=${encodeURIComponent(v)}`);
-  if (co.slug === DEMO_SLUG) return back('e', 'دي نسخة تجريبية، مفيش بيانات بتتسجل');
+  if (co.is_demo) return back('e', 'دي نسخة تجريبية، مفيش بيانات بتتسجل');
   if (c.body.website) return back('sent', 1); // honeypot
   if (limited(c.ip, 'inq', 5)) return back('e', 'طلبات كتير، جرب بعد دقيقة');
   const un = await one('SELECT * FROM units WHERE id=? AND company_id=?', c.body.unit_id, co.id);
@@ -354,21 +360,10 @@ async function wipeCompany(cid) {
   await run('DELETE FROM users WHERE company_id=?', cid);
   await run('DELETE FROM companies WHERE id=?', cid);
 }
-async function seedDemo() {
-  let co = await one('SELECT * FROM companies WHERE slug=?', DEMO_SLUG);
-  let keep = null;
-  if (co) {
-    const n = await one('SELECT (SELECT count(*) FROM users WHERE company_id=?) u, (SELECT count(*) FROM leads WHERE company_id=?) l, (SELECT count(*) FROM units WHERE company_id=?) un', co.id, co.id, co.id);
-    if (+n.u > 0 && +n.l > 0 && +n.un > 0) return co;
-    // a visitor emptied the demo company: rebuild it, but keep the same demo login so the saved password still works
-    keep = await one("SELECT email, pass FROM users WHERE company_id=? AND role='owner' ORDER BY id LIMIT 1", co.id);
-    await wipeCompany(co.id);
-  }
-  const cid = await ins('INSERT INTO companies(name,slug,whatsapp,sla_minutes,created_at) VALUES(?,?,?,?,?)', 'شركة النخبة للتسويق العقاري', DEMO_SLUG, '01000000000', 15, now());
-  co = await one('SELECT * FROM companies WHERE id=?', cid);
-  const owner = await ins('INSERT INTO users(company_id,name,email,pass,role,created_at) VALUES(?,?,?,?,?,?)', cid, 'مدير المبيعات', keep?.email || 'demo-owner@example.com', keep?.pass || hash(crypto.randomBytes(24).toString('hex')), 'owner', now());
-  const s1 = await ins('INSERT INTO users(company_id,name,email,pass,role,created_at) VALUES(?,?,?,?,?,?)', cid, 'سارة سيلز', 'demo-sara@example.com', hash(crypto.randomBytes(24).toString('hex')), 'sales', now());
-  const s2 = await ins('INSERT INTO users(company_id,name,email,pass,role,created_at) VALUES(?,?,?,?,?,?)', cid, 'محمد سيلز', 'demo-mo@example.com', hash(crypto.randomBytes(24).toString('hex')), 'sales', now());
+async function seedInto(cid, ownerEmail, ownerPass) {
+  const owner = await ins('INSERT INTO users(company_id,name,email,pass,role,created_at) VALUES(?,?,?,?,?,?)', cid, 'مدير المبيعات', ownerEmail, ownerPass, 'owner', now());
+  const s1 = await ins('INSERT INTO users(company_id,name,email,pass,role,created_at) VALUES(?,?,?,?,?,?)', cid, 'سارة سيلز', 's' + crypto.randomBytes(4).toString('hex') + '@example.com', hash(crypto.randomBytes(24).toString('hex')), 'sales', now());
+  const s2 = await ins('INSERT INTO users(company_id,name,email,pass,role,created_at) VALUES(?,?,?,?,?,?)', cid, 'محمد سيلز', 'm' + crypto.randomBytes(4).toString('hex') + '@example.com', hash(crypto.randomBytes(24).toString('hex')), 'sales', now());
   const units = [
     ['شقة 3 غرف - النخيل', 'كمبوند النخيل', 'التجمع الخامس', 3, 140, 4500000, 450000, 7, '2027'],
     ['شقة 2 غرف - الياسمين', 'كمبوند الياسمين', 'الشيخ زايد', 2, 105, 3200000, 320000, 6, '2026'],
@@ -396,12 +391,33 @@ async function seedDemo() {
     if (r[6] > 0) await run('INSERT INTO activities(lead_id,company_id,user_id,kind,body,created_at) VALUES(?,?,?,?,?,?)', lid, cid, r[5], 'اتصال', 'اتكلمنا معاه وحددنا معاد', assigned + 900);
     if (r[4] === 'معاينة' || r[4] === 'حجز' || r[4] === 'تعاقد') await run('INSERT INTO tasks(lead_id,company_id,user_id,title,due_at) VALUES(?,?,?,?,?)', lid, cid, r[5], 'متابعة بعد المعاينة', now() + 86400);
   }
-  return co;
+  return owner;
+}
+// the shared public showcase company (slug demo) - read only, kept for the demo link
+async function seedDemo() {
+  let co = await one('SELECT * FROM companies WHERE slug=?', DEMO_SLUG);
+  let keep = null;
+  if (co) {
+    const n = await one('SELECT (SELECT count(*) FROM users WHERE company_id=?) u, (SELECT count(*) FROM leads WHERE company_id=?) l, (SELECT count(*) FROM units WHERE company_id=?) un', co.id, co.id, co.id);
+    if (+n.u > 0 && +n.l > 0 && +n.un > 0) return co;
+    keep = await one("SELECT email, pass FROM users WHERE company_id=? AND role='owner' ORDER BY id LIMIT 1", co.id);
+    await wipeCompany(co.id);
+  }
+  const cid = await ins('INSERT INTO companies(name,slug,whatsapp,sla_minutes,is_demo,created_at) VALUES(?,?,?,?,1,?)', 'شركة النخبة للتسويق العقاري', DEMO_SLUG, '01000000000', 15, now());
+  await seedInto(cid, keep?.email || 'demo-owner@example.com', keep?.pass || hash(crypto.randomBytes(24).toString('hex')));
+  return await one('SELECT * FROM companies WHERE id=?', cid);
+}
+// a private throwaway company for one visitor; expires on its own
+const DEMO_TTL_DAYS = 7;
+async function newDemoCompany() {
+  const slug = 'demo-' + crypto.randomBytes(4).toString('hex');
+  const cid = await ins('INSERT INTO companies(name,slug,whatsapp,sla_minutes,is_demo,demo_expires_at,created_at) VALUES(?,?,?,?,1,?,?)', 'شركة النخبة للتسويق العقاري', slug, '', 15, now() + DEMO_TTL_DAYS * 86400, now());
+  await seedInto(cid, 'owner-' + slug + '@example.com', hash(crypto.randomBytes(24).toString('hex')));
+  return await one("SELECT * FROM users WHERE company_id=? AND role='owner' ORDER BY id LIMIT 1", cid);
 }
 route('POST', '/demo', async c => {
-  if (limited(c.ip, 'demo', 20)) return c.out('محاولات كتير، استنى دقيقة', 429);
-  const co = await seedDemo();
-  const u = await one("SELECT * FROM users WHERE company_id=? AND role='owner' ORDER BY id LIMIT 1", co.id);
+  if (limited(c.ip, 'demo', 8)) return c.out('محاولات كتير، استنى دقيقة', 429);
+  const u = await newDemoCompany();
   if (!u) return c.redirect('/login');
   c.redirect('/leads', setCookie(await newSession(u.id)));
 });
@@ -409,9 +425,10 @@ route('POST', '/demo', async c => {
 // ---------- team, reports, export
 route('GET', '/team', ownerOnly(async c => {
   const u = c.user; const us = await q('SELECT * FROM users WHERE company_id=? ORDER BY id', u.company_id); const e = c.url.searchParams.get('e'); const mm = c.url.searchParams.get('m');
-  c.out(page('الفريق', `<h1>الفريق</h1>${e ? `<div class="err">${esc(e)}</div>` : ''}${mm ? `<div class="okb">${esc(mm)}</div>` : ''}<div class="card"><h2>إضافة سيلز</h2><form method="post" action="/team" class="row"><div><label>الاسم</label><input name="name" required></div><div><label>الإيميل</label><input name="email" type="email" required></div><div><label>كلمة السر</label><input name="password" type="password" minlength="8" required></div><div style="flex:0"><button>إضافة</button></div></form></div>
+  const rst = c.url.searchParams.get('reset'); const base = (c.req.headers['x-forwarded-proto'] || 'http') + '://' + c.req.headers.host;
+  c.out(page('الفريق', `<h1>الفريق</h1>${e ? `<div class="err">${esc(e)}</div>` : ''}${mm ? `<div class="okb">${esc(mm)}</div>` : ''}${rst ? `<div class="card"><h2>رابط استرجاع كلمة السر</h2><p>ابعت اللينك ده للمستخدم بنفسك (واتساب أو إيميل). صالح ٢٤ ساعة ولمرة واحدة.</p><input readonly value="${base}/reset/${rst}" onclick="this.select()" style="width:100%;direction:ltr;font-size:12px"></div>` : ''}<div class="card"><h2>إضافة سيلز</h2><form method="post" action="/team" class="row"><div><label>الاسم</label><input name="name" required></div><div><label>الإيميل</label><input name="email" type="email" required></div><div><label>كلمة السر</label><input name="password" type="password" minlength="8" required></div><div style="flex:0"><button>إضافة</button></div></form></div>
 <div class="card"><h2>الإعدادات</h2><form method="post" action="/settings" class="row"><div><label>مهلة الرد على العميل الجديد (دقيقة)، بعدها بيتحول لزميل</label><input type="number" name="sla" min="1" max="1440" value="${u.sla_minutes}"></div><div><label>رقم واتساب الشركة (للمعرض)</label><input name="whatsapp" value="${esc(u.whatsapp)}" placeholder="01012345678"></div><div style="flex:0"><button>حفظ</button></div></form></div>
-<div class="card"><table><thead><tr><th>الاسم</th><th>الإيميل</th><th>الدور</th><th>الحالة</th><th></th></tr></thead><tbody>${us.map(x => `<tr><td>${esc(x.name)}</td><td dir="ltr" style="text-align:right">${esc(x.email)}</td><td>${x.role === 'owner' ? 'مدير' : 'سيلز'}</td><td>${x.active ? 'شغال' : 'موقوف'}</td><td>${x.role === 'sales' ? `<form method="post" action="/team/${x.id}/toggle" style="margin:0"><button class="sm ${x.active ? 'red' : 'sec'}">${x.active ? 'إيقاف وتحويل عملائه' : 'تفعيل'}</button></form>` : ''}${u.slug === 'demo' ? '' : `<form method="post" action="/team/${x.id}/password" style="margin:6px 0 0"><input type="password" name="password" minlength="8" placeholder="كلمة سر جديدة" required style="font-size:12px;padding:4px;width:150px"><button class="sm sec">تعيين</button></form>`}</td></tr>`).join('')}</tbody></table></div>`, u, '/team'));
+<div class="card"><table><thead><tr><th>الاسم</th><th>الإيميل</th><th>الدور</th><th>الحالة</th><th></th></tr></thead><tbody>${us.map(x => `<tr><td>${esc(x.name)}</td><td dir="ltr" style="text-align:right">${esc(x.email)}</td><td>${x.role === 'owner' ? 'مدير' : 'سيلز'}</td><td>${x.active ? 'شغال' : 'موقوف'}</td><td>${x.role === 'sales' ? `<form method="post" action="/team/${x.id}/toggle" style="margin:0"><button class="sm ${x.active ? 'red' : 'sec'}">${x.active ? 'إيقاف وتحويل عملائه' : 'تفعيل'}</button></form>` : ''}${u.is_demo ? '' : `<form method="post" action="/team/${x.id}/password" style="margin:6px 0 0"><input type="password" name="password" minlength="8" placeholder="كلمة سر جديدة" required style="font-size:12px;padding:4px;width:150px"><button class="sm sec">تعيين</button></form><form method="post" action="/team/${x.id}/reset-link" style="margin:4px 0 0"><button class="sm sec">رابط استرجاع</button></form>`}</td></tr>`).join('')}</tbody></table></div>`, u, '/team'));
 }));
 route('POST', '/team', ownerOnly(async c => {
   const { name = '', email = '', password = '' } = c.body; const em = email.trim().toLowerCase();
@@ -441,7 +458,7 @@ route('GET', '/reports', need(async c => {
 }));
 const csvCell = v => { let s = String(v ?? ''); if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; return '"' + s.replace(/"/g, '""') + '"'; };
 route('POST', '/team/:id/password', ownerOnly(async (c, p) => {
-  if (c.user.slug === DEMO_SLUG) return c.redirect('/team?e=' + encodeURIComponent('دي شركة العرض التجريبي، كلمة سرها ثابتة عن قصد'));
+  if (c.user.is_demo) return c.redirect('/team?e=' + encodeURIComponent('دي شركة العرض التجريبي، كلمة سرها ثابتة عن قصد'));
   const t = await one('SELECT * FROM users WHERE id=? AND company_id=?', p.id, c.user.company_id);
   const pw = c.body.password || '';
   if (!t) return c.redirect('/team?e=' + encodeURIComponent('المستخدم مش موجود'));
@@ -452,15 +469,40 @@ route('POST', '/team/:id/password', ownerOnly(async (c, p) => {
   else await run('DELETE FROM sessions WHERE user_id=?', t.id);
   c.redirect('/team?m=' + encodeURIComponent('اتغيرت كلمة السر لـ ' + t.name));
 }));
+route('POST', '/team/:id/reset-link', ownerOnly(async (c, p) => {
+  if (c.user.is_demo) return c.redirect('/team?e=' + encodeURIComponent('دي شركة العرض التجريبي، كلمة سرها ثابتة عن قصد'));
+  const t = await one('SELECT * FROM users WHERE id=? AND company_id=?', p.id, c.user.company_id);
+  if (!t) return c.redirect('/team?e=' + encodeURIComponent('المستخدم مش موجود'));
+  const token = crypto.randomBytes(24).toString('hex');
+  await run('INSERT INTO resets(token,user_id,expires_at,used) VALUES(?,?,?,0)', token, t.id, now() + 86400);
+  c.redirect('/team?reset=' + token);
+}));
+route('GET', '/reset/:token', async c => {
+  const tk = c.url.pathname.split('/')[2];
+  const r = await one('SELECT r.*, u.name FROM resets r JOIN users u ON u.id=r.user_id WHERE r.token=?', tk);
+  if (!r || r.used || r.expires_at < now()) return c.out(page('رابط غير صالح', '<div class="card auth"><h1>الرابط مش صالح</h1><p>الرابط ده استخدم قبل كده أو انتهت صلاحيته. اطلب من مدير الحساب رابط جديد.</p><p><a href="/login">تسجيل الدخول</a></p></div>'));
+  c.out(page('كلمة سر جديدة', `<div class="card auth"><h1>كلمة سر جديدة</h1><p>للمستخدم: <b>${esc(r.name)}</b></p>${c.url.searchParams.get('e') ? '<div class="err">كلمة السر قصيرة، ٨ حروف على الأقل</div>' : ''}<form method="post" action="/reset/${tk}"><label>كلمة السر الجديدة</label><input type="password" name="password" minlength="8" required><br><br><button>حفظ</button></form></div>`));
+});
+route('POST', '/reset/:token', async c => {
+  const tk = c.url.pathname.split('/')[2];
+  const r = await one('SELECT * FROM resets WHERE token=?', tk);
+  if (!r || r.used || r.expires_at < now()) return c.redirect('/login?e=1');
+  if ((c.body.password || '').length < 8) return c.redirect('/reset/' + tk + '?e=1');
+  await run('UPDATE users SET pass=? WHERE id=?', hash(c.body.password), r.user_id);
+  await run('UPDATE resets SET used=1 WHERE token=?', tk);
+  await run('DELETE FROM sessions WHERE user_id=?', r.user_id);
+  c.redirect('/login?r=1');
+});
 route('GET', '/account', need(async c => {
   const u = c.user; const e = c.url.searchParams.get('m');
+  const bks = u.role === 'owner' ? await q('SELECT id, created_at FROM backups WHERE company_id=? ORDER BY id DESC LIMIT 7', u.company_id) : [];
   c.out(page('الحساب', `<h1>الحساب</h1>${e ? `<div class="okb">${esc(e)}</div>` : ''}
-<div class="card"><h2>تغيير كلمة السر</h2>${u.slug === 'demo' ? '<p>دي شركة العرض التجريبي، كلمة سرها ثابتة عن قصد عشان رابط الدخول يفضل شغال. جرّب على شركة حقيقية لتغيير كلمة السر.</p>' : `<form method="post" action="/account/password"><label>كلمة السر الحالية</label><input type="password" name="old" required><br><br><label>كلمة السر الجديدة (٨ حروف على الأقل)</label><input type="password" name="new" minlength="8" required><br><br><button>حفظ</button></form>`}</div>
-${u.role === 'owner' ? `<div class="card"><h2>نسخة احتياطية من بيانات الشركة</h2><p>ملف JSON فيه الوحدات والعملاء والأنشطة والمهام والفريق (بدون كلمات السر).</p><a href="/backup.json"><button class="sec">تنزيل النسخة الاحتياطية</button></a> <a href="/export.csv"><button class="sec">تصدير العملاء CSV</button></a></div>` : ''}`, u, '/account'));
+<div class="card"><h2>تغيير كلمة السر</h2>${u.is_demo ? '<p>دي شركة العرض التجريبي، كلمة سرها ثابتة عن قصد عشان رابط الدخول يفضل شغال. جرّب على شركة حقيقية لتغيير كلمة السر.</p>' : `<form method="post" action="/account/password"><label>كلمة السر الحالية</label><input type="password" name="old" required><br><br><label>كلمة السر الجديدة (٨ حروف على الأقل)</label><input type="password" name="new" minlength="8" required><br><br><button>حفظ</button></form>`}</div>
+${u.role === 'owner' ? `<div class="card"><h2>نسخة احتياطية من بيانات الشركة</h2><p>ملف JSON فيه الوحدات والعملاء والأنشطة والمهام والفريق (بدون كلمات السر).</p><a href="/backup.json"><button class="sec">تنزيل النسخة الاحتياطية</button></a> <a href="/export.csv"><button class="sec">تصدير العملاء CSV</button></a>${bks.length ? `<h3 style="margin:16px 0 6px">نسخ تلقائية (آخر ٧)</h3><ul style="padding-inline-start:18px;margin:0">${bks.map(b => `<li><a href="/backup/${b.id}.json">${fmtDate(b.created_at)}</a></li>`).join('')}</ul>` : '<p style="color:var(--mut);font-size:13px;margin:12px 0 0">أول نسخة تلقائية بتتعمل خلال ساعة من الاستخدام.</p>'}</div>` : ''}`, u, '/account'));
 }));
 route('POST', '/account/password', need(async c => {
   const u = c.user; const back = m => c.redirect('/account?m=' + encodeURIComponent(m));
-  if (u.slug === DEMO_SLUG) return back('دي شركة العرض التجريبي، كلمة سرها ثابتة عن قصد عشان رابط الدخول يفضل شغال');
+  if (u.is_demo) return back('دي شركة العرض التجريبي، كلمة سرها ثابتة عن قصد عشان رابط الدخول يفضل شغال');
   if (!verify(c.body.old || '', u.pass)) return back('كلمة السر الحالية غلط');
   if ((c.body.new || '').length < 8) return back('كلمة السر الجديدة قصيرة');
   await run('UPDATE users SET pass=? WHERE id=?', hash(c.body.new), u.id);
@@ -468,11 +510,36 @@ route('POST', '/account/password', need(async c => {
   await run('DELETE FROM sessions WHERE user_id=? AND token<>?', u.id, tok);
   back('اتغيرت كلمة السر');
 }));
-route('GET', '/forgot', async c => c.out(page('نسيت كلمة السر', `<div class="card auth"><h1>نسيت كلمة السر</h1>${c.url.searchParams.get('sent') ? '<div class="okb">لو الإيميل ده مسجل عندنا، مدير حساب الشركة هو اللي بيغير كلمة السر من صفحة «الفريق» أو من صفحته الشخصية. كلم مدير الحساب وهيعملهالك في دقيقة.</div>' : ''}<form method="post" action="/forgot"><label>الإيميل</label><input name="email" type="email" required><br><br><button>إرسال</button></form><p style="color:var(--mut);font-size:13px">مفيش إيميل تلقائي لسه، فالتغيير بيتم عن طريق مدير الحساب.</p></div>`)));
+route('GET', '/forgot', async c => c.out(page('نسيت كلمة السر', `<div class="card auth"><h1>نسيت كلمة السر</h1>${c.url.searchParams.get('sent') ? '<div class="okb">كلم مدير حساب الشركة، وهو من صفحة «الفريق» يقدر يعيّنلك كلمة سر جديدة أو يبعتلك رابط استرجاع بيفتح صفحة تغيّر منها كلمة السر بنفسك. الرابط صالح ٢٤ ساعة ولمرة واحدة.</div>' : ''}<form method="post" action="/forgot"><label>الإيميل</label><input name="email" type="email" required><br><br><button>إرسال</button></form><p style="color:var(--mut);font-size:13px">مفيش إيميل تلقائي لسه، فالتغيير بيتم عن طريق مدير الحساب.</p></div>`)));
 route('POST', '/forgot', async c => {
   if (limited(c.ip, 'forgot', 10)) return c.out('محاولات كتير، استنى دقيقة', 429);
   c.redirect('/forgot?sent=1');
 });
+async function snapshotCompany(cid) {
+  const co = await one('SELECT id, name, slug, whatsapp, sla_minutes, created_at FROM companies WHERE id=?', cid);
+  if (!co) return;
+  const data = { exported_at: new Date().toISOString(), app: 'CRM عقاري', company: co,
+    users: await q('SELECT id, name, email, role, active, created_at FROM users WHERE company_id=? ORDER BY id', cid),
+    units: await q('SELECT id, title, project, area, bedrooms, sqm, price, down_payment, years, delivery, status, published, created_at, (image IS NOT NULL) AS has_image FROM units WHERE company_id=? ORDER BY id', cid),
+    leads: await q('SELECT * FROM leads WHERE company_id=? ORDER BY id', cid),
+    activities: await q('SELECT * FROM activities WHERE company_id=? ORDER BY id', cid),
+    tasks: await q('SELECT * FROM tasks WHERE company_id=? ORDER BY id', cid) };
+  await run('INSERT INTO backups(company_id, created_at, data) VALUES(?,?,?)', cid, now(), JSON.stringify(data));
+  await run('DELETE FROM backups WHERE company_id=? AND id NOT IN (SELECT id FROM backups WHERE company_id=? ORDER BY id DESC LIMIT 7)', cid, cid);
+}
+let lastSnap = 0;
+async function lazySnapshot() {
+  if (Date.now() - lastSnap < 3600000) return;
+  lastSnap = Date.now();
+  const rows = await q('SELECT c.id FROM companies c WHERE COALESCE(c.is_demo,0)=0 AND NOT EXISTS (SELECT 1 FROM backups b WHERE b.company_id=c.id AND b.created_at > ?)', now() - 86400);
+  for (const r of rows) await snapshotCompany(r.id).catch(e => console.error('snap', e.message));
+}
+route('GET', '/backup/:id.json', ownerOnly(async (c, p) => {
+  const b = await one('SELECT * FROM backups WHERE id=? AND company_id=?', p.id, c.user.company_id);
+  if (!b) return c.out('مفيش نسخة بالرقم ده', 404);
+  c.res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'content-disposition': `attachment; filename="backup-${b.id}.json"`, 'cache-control': 'no-store' });
+  c.res.end(typeof b.data === 'string' ? b.data : JSON.stringify(b.data));
+}));
 route('GET', '/backup.json', ownerOnly(async c => {
   const co = await one('SELECT id, name, slug, whatsapp, sla_minutes, created_at FROM companies WHERE id=?', c.user.company_id);
   const data = {
@@ -500,4 +567,4 @@ if (!process.env.VERCEL) {
   const server = http.createServer(handler);
   server.listen(PORT, '0.0.0.0', () => console.log('listening ' + PORT));
   process.on('SIGTERM', () => server.close(() => pool.end()));
-  }
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                        }
