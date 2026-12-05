@@ -1,0 +1,4 @@
+{
+  "builds": [{ "src": "server.mjs", "use": "@vercel/node" }],
+  "rewrites": [{ "source": "/(.*)", "destination": "/server.mjs" }]
+}
