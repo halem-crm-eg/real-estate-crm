@@ -18,7 +18,7 @@ const one = async (sql, ...a) => (await q(sql, ...a))[0];
 const run = async (sql, ...a) => pool.query(conv(sql), a);
 const ins = async (sql, ...a) => (await pool.query(conv(sql) + ' RETURNING id', a)).rows[0].id;
 await pool.query(`
-CREATE TABLE IF NOT EXISTS companies(id BIGSERIAL PRIMARY KEY, name TEXT, slug TEXT UNIQUE, whatsapp TEXT DEFAULT '', sla_minutes INTEGER DEFAULT 15, rr_index INTEGER DEFAULT 0, created_at BIGINT);
+CREATE TABLE IF NOT EXISTS companies(id BIGSERIAL PRIMARY KEY, name TEXT, slug TEXT UNIQUE, whatsapp TEXT DEFAULT '', sla_minutes INTEGER DEFAULT 15, rr_index INTEGER DEFAULT 0, showcase_on INTEGER DEFAULT 0, created_at BIGINT);
 CREATE TABLE IF NOT EXISTS users(id BIGSERIAL PRIMARY KEY, company_id BIGINT REFERENCES companies(id), name TEXT, email TEXT UNIQUE, pass TEXT, role TEXT, active INTEGER DEFAULT 1, created_at BIGINT);
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id BIGINT REFERENCES users(id), created_at BIGINT);
 CREATE TABLE IF NOT EXISTS units(id BIGSERIAL PRIMARY KEY, company_id BIGINT REFERENCES companies(id), title TEXT, project TEXT, area TEXT, bedrooms INTEGER, sqm INTEGER, price BIGINT, down_payment BIGINT, years INTEGER, delivery TEXT, status TEXT DEFAULT 'متاح', published INTEGER DEFAULT 1, created_at BIGINT);
@@ -159,7 +159,7 @@ const handler = async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const ip = req.headers['x-forwarded-for']?.split(',')[0] || req.socket.remoteAddress;
   const ck = parseCookies(req.headers.cookie);
-  const s = ck.sid && await one('SELECT u.*, c.name AS company_name, c.slug, c.sla_minutes, c.whatsapp, c.is_demo FROM sessions s JOIN users u ON u.id=s.user_id JOIN companies c ON c.id=u.company_id WHERE s.token=? AND u.active=1', ck.sid);
+  const s = ck.sid && await one('SELECT u.*, c.name AS company_name, c.slug, c.sla_minutes, c.whatsapp, c.is_demo, c.showcase_on FROM sessions s JOIN users u ON u.id=s.user_id JOIN companies c ON c.id=u.company_id WHERE s.token=? AND u.active=1', ck.sid);
   const ctype = String(req.headers['content-type'] || '');
   const multipart = ctype.startsWith('multipart/form-data');
   const ctx = { req, res, url, ip, user: s || null, body: req.method === 'POST' && !multipart ? await readBody(req) : {}, multipart, ctype };
@@ -379,7 +379,7 @@ route('POST', '/tasks/:id/done', need(async (c, p) => { const t = await one('SEL
 route('GET', '/units', need(async c => {
   const u = c.user; const us = await q('SELECT *, (image IS NOT NULL) AS has_img FROM units WHERE company_id=? ORDER BY id DESC', u.company_id); const owner = u.role === 'owner';
   c.out(page('الوحدات', `<h1>مخزون الوحدات</h1>
-<div class="card"><b>رابط معرض الشركة العام:</b> <a href="/s/${u.slug}" target="_blank"><span dir="ltr">/s/${u.slug}</span></a> <span class="m" style="color:var(--mut)">(الوحدات المنشورة والمتاحة بس بتظهر فيه)</span></div>
+<div class="card">${u.showcase_on ? `<b>معرض الشركة منشور للعامة:</b> <a href="/s/${u.slug}" target="_blank"><span dir="ltr">/s/${u.slug}</span></a> <span class="m" style="color:var(--mut)">(الوحدات المنشورة والمتاحة بس بتظهر فيه)</span>${owner ? `<form method="post" action="/showcase" style="margin:10px 0 0"><input type="hidden" name="on" value="0"><button class="sm red">إيقاف النشر</button></form>` : ''}` : `<b>معرض الشركة مقفول ومش ظاهر لأي حد.</b> <div class="m" style="color:var(--mut);margin:6px 0 0">لو فتحته، اسم الشركة ورقم واتساب الشركة والوحدات المنشورة والمتاحة هيبقوا ظاهرين لأي حد معاه الرابط، وأي حد يقدر يسيب اسمه وموبايله.</div>${owner ? `<form method="post" action="/showcase" style="margin:10px 0 0"><input type="hidden" name="on" value="1"><button class="sm">أنشر المعرض</button></form>` : ''}`}</div>
 ${owner ? `<div class="card"><h2>إضافة وحدة</h2><form method="post" action="/units"><div class="row"><div><label>عنوان الوحدة</label><input name="title" required placeholder="شقة ٣ غرف تشطيب كامل"></div><div><label>المشروع / الكمبوند</label><input name="project" required></div><div><label>المنطقة</label><input name="area" required placeholder="التجمع الخامس"></div></div><br><div class="row"><div><label>غرف</label><input type="number" name="bedrooms" min="0"></div><div><label>المساحة م²</label><input type="number" name="sqm" min="1" required></div><div><label>السعر (ج.م)</label><input type="number" name="price" min="1" required></div><div><label>المقدم (ج.م)</label><input type="number" name="down_payment" min="0"></div><div><label>سنين التقسيط</label><input type="number" name="years" min="0"></div><div><label>الاستلام</label><input name="delivery" placeholder="٢٠٢٨"></div><div style="flex:0"><button>إضافة</button></div></div></form></div>` : ''}
 <div class="card"><table><thead><tr><th>الوحدة</th><th>المشروع</th><th>المساحة</th><th>السعر</th><th>الحالة</th><th>في المعرض</th>${owner ? '<th></th>' : ''}</tr></thead><tbody>${us.map(x => `<tr><td>${x.has_img ? `<img src="/u/${x.id}.jpg?v=${x.image_at || 0}" alt="" style="width:56px;height:42px;object-fit:cover;border-radius:6px;vertical-align:middle;margin-inline-end:6px">` : ''}${esc(x.title)}${owner ? `<form method="post" action="/units/${x.id}/image" enctype="multipart/form-data" style="margin-top:6px;display:flex;gap:4px;align-items:center"><input type="file" name="photo" accept="image/png,image/jpeg,image/webp" required style="font-size:12px;width:150px;padding:2px"><button class="sm sec">رفع صورة</button></form>` : ''}</td><td>${esc(x.project)} · ${esc(x.area)}</td><td>${x.sqm} م²</td><td>${money(x.price)}</td><td><span class="tag ${x.status === 'متاح' ? 'ok' : 'bad'}">${esc(x.status)}</span></td><td>${x.published ? 'منشورة' : 'مخفية'}</td>${owner ? `<td><form method="post" action="/units/${x.id}" style="margin:0;display:flex;gap:4px"><select name="status">${opts(['متاح', 'محجوز', 'مباع'], x.status)}</select><select name="published"><option value="1" ${x.published ? 'selected' : ''}>نشر</option><option value="0" ${!x.published ? 'selected' : ''}>إخفاء</option></select><button class="sm sec">حفظ</button></form></td>` : ''}</tr>`).join('') || '<tr><td colspan="7">لسه مفيش وحدات</td></tr>'}</tbody></table></div>`, u, '/units'));
 }));
@@ -389,6 +389,7 @@ route('POST', '/units', ownerOnly(async c => {
   await run('INSERT INTO units(company_id,title,project,area,bedrooms,sqm,price,down_payment,years,delivery,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)', c.user.company_id, b.title.trim().slice(0, 120), (b.project || '').slice(0, 80), (b.area || '').slice(0, 80), int(b.bedrooms), int(b.sqm), int(b.price), int(b.down_payment), int(b.years), (b.delivery || '').slice(0, 40), now());
   c.redirect('/units');
 }));
+route('POST', '/showcase', ownerOnly(async c => { await run('UPDATE companies SET showcase_on=? WHERE id=?', c.body.on === '1' ? 1 : 0, c.user.company_id); c.redirect('/units'); }));
 route('POST', '/units/:id', ownerOnly(async (c, p) => { if (['متاح', 'محجوز', 'مباع'].includes(c.body.status)) await run('UPDATE units SET status=?, published=? WHERE id=? AND company_id=?', c.body.status, c.body.published === '0' ? 0 : 1, p.id, c.user.company_id); c.redirect('/units'); }));
 route('POST', '/units/:id/image', ownerOnly(async (c, p) => {
   const un = await one('SELECT id FROM units WHERE id=? AND company_id=?', p.id, c.user.company_id);
@@ -403,8 +404,10 @@ route('POST', '/units/:id/image', ownerOnly(async (c, p) => {
 }));
 route('GET', '/u/:id', async c => {
   const raw = c.url.pathname.split('/')[2] || ''; const id = raw.replace(/\.[a-z]+$/i, '');
-  const un = await one('SELECT image, image_mime FROM units WHERE id=?', id);
+  const un = await one('SELECT u.image, u.image_mime, u.company_id, co.showcase_on, co.is_demo FROM units u JOIN companies co ON co.id=u.company_id WHERE u.id=?', id);
   if (!un || !un.image) return c.out('مفيش صورة', 404);
+  const mine = c.user && Number(c.user.company_id) === Number(un.company_id);
+  if (!mine && !un.showcase_on && !un.is_demo) return c.out('مفيش صورة', 404);
   c.res.writeHead(200, { 'content-type': un.image_mime || 'image/jpeg', 'cache-control': 'public, max-age=86400', 'x-content-type-options': 'nosniff' });
   c.res.end(un.image);
 });
@@ -413,6 +416,7 @@ route('GET', '/s/:slug', async c => {
   if (!co) return c.out(page('غير موجود', '<div class="card">المعرض غير موجود</div>'), 404);
   const us = await q(`SELECT *, (image IS NOT NULL) AS has_img FROM units WHERE company_id=? AND published=1 AND status='متاح' ORDER BY id DESC`, co.id);
   const isDemo = !!co.is_demo || co.slug === DEMO_SLUG;
+  if (!isDemo && !co.showcase_on) return c.out(page('غير متاح', '<div class="card auth"><h1>الصفحة غير متاحة</h1><p>المعرض ده مش منشور.</p><p><a href="/login">دخول</a></p></div>'), 404);
   const sent = c.url.searchParams.get('sent'), err = c.url.searchParams.get('e');
   c.out(page(co.name + ' | وحدات متاحة', `<div class="pub" style="margin:-20px -16px 20px"><h1>${esc(co.name)}</h1><p>${isDemo ? 'نسخة تجريبية لعرض شكل النظام' : 'وحدات متاحة للبيع، سيب بياناتك ومستشارنا يتواصل معاك'}</p></div>${isDemo ? `<div style="background:#fff4d6;border:1px solid #f0d48a;color:#7a5200;padding:12px 14px;border-radius:10px;margin:0 0 16px;font-weight:600;line-height:1.7">دي نسخة تجريبية ببيانات وهمية لعرض شكل النظام فقط، ومش شركة عقارية حقيقية. الأسعار والوحدات والأسماء كلها افتراضية، والبيانات اللي بتتكتب هنا مش بتتسجل ولا حد بيتواصل معاك.</div>` : ''}${sent ? '<div class="okb">وصلنا طلبك، هنتواصل معاك قريب</div>' : ''}${err ? `<div class="err">${esc(err)}</div>` : ''}
 <div class="grid">${us.map(x => `<div class="card unit">${x.has_img ? `<img src="/u/${x.id}.jpg?v=${x.image_at || 0}" alt="${esc(x.title)}" style="width:100%;height:170px;object-fit:cover;border-radius:8px;margin-bottom:10px">` : ''}<h3>${esc(x.title)}</h3><div class="m" style="color:var(--mut)">${esc(x.project)} · ${esc(x.area)}</div><div class="price">${money(x.price)}</div><p>${x.bedrooms != null ? x.bedrooms + ' غرف · ' : ''}${x.sqm} م²${x.down_payment ? `<br>مقدم ${money(x.down_payment)}` : ''}${x.years ? ` · تقسيط ${x.years} سنين` : ''}${x.delivery ? `<br>الاستلام ${esc(x.delivery)}` : ''}</p>
@@ -421,6 +425,7 @@ ${isDemo ? '<p style="color:#7a5200;font-size:13px;margin:8px 0 0">التسجي�
 route('POST', '/s/:slug/inquiry', async c => {
   const slug = c.url.pathname.split('/')[2]; const co = await one('SELECT * FROM companies WHERE slug=?', slug); if (!co) return c.out('غير موجود', 404);
   const back = (k, v) => c.redirect(`/s/${slug}?${k}=${encodeURIComponent(v)}`);
+  if (!co.is_demo && !co.showcase_on) return c.out('غير موجود', 404);
   if (co.is_demo) return back('e', 'دي نسخة تجريبية، مفيش بيانات بتتسجل');
   if (c.body.website) return back('sent', 1); // honeypot
   if (limited(c.ip, 'inq', 5)) return back('e', 'طلبات كتير، جرب بعد دقيقة');
@@ -647,4 +652,4 @@ if (!process.env.VERCEL) {
   const server = http.createServer(handler);
   server.listen(PORT, '0.0.0.0', () => console.log('listening ' + PORT));
   process.on('SIGTERM', () => server.close(() => pool.end()));
-    }
+     }
