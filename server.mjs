@@ -32,6 +32,7 @@ ALTER TABLE units ADD COLUMN IF NOT EXISTS image_at BIGINT;
 `);
 const STAGES = ['جديد', 'تم التواصل', 'معاينة', 'حجز', 'تعاقد', 'خسارة'];
 const SOURCES = ['فيسبوك', 'إنستجرام', 'واتساب', 'اتصال', 'معرض الوحدات', 'موقع', 'إحالة', 'أخرى'];
+const DEMO_SLUG = 'demo';
 const now = () => Math.floor(Date.now() / 1000);
 
 // ---------- helpers
@@ -325,14 +326,16 @@ route('GET', '/s/:slug', async c => {
   const slug = c.url.pathname.split('/')[2]; const co = await one('SELECT * FROM companies WHERE slug=?', slug);
   if (!co) return c.out(page('غير موجود', '<div class="card">المعرض غير موجود</div>'), 404);
   const us = await q(`SELECT *, (image IS NOT NULL) AS has_img FROM units WHERE company_id=? AND published=1 AND status='متاح' ORDER BY id DESC`, co.id);
+  const isDemo = co.slug === DEMO_SLUG;
   const sent = c.url.searchParams.get('sent'), err = c.url.searchParams.get('e');
-  c.out(page(co.name + ' | وحدات متاحة', `<div class="pub" style="margin:-20px -16px 20px"><h1>${esc(co.name)}</h1><p>وحدات متاحة للبيع، سيب بياناتك ومستشارنا يتواصل معاك</p></div>${sent ? '<div class="okb">وصلنا طلبك، هنتواصل معاك قريب</div>' : ''}${err ? `<div class="err">${esc(err)}</div>` : ''}
+  c.out(page(co.name + ' | وحدات متاحة', `<div class="pub" style="margin:-20px -16px 20px"><h1>${esc(co.name)}</h1><p>${isDemo ? 'نسخة تجريبية لعرض شكل النظام' : 'وحدات متاحة للبيع، سيب بياناتك ومستشارنا يتواصل معاك'}</p></div>${isDemo ? `<div style="background:#fff4d6;border:1px solid #f0d48a;color:#7a5200;padding:12px 14px;border-radius:10px;margin:0 0 16px;font-weight:600;line-height:1.7">دي نسخة تجريبية ببيانات وهمية لعرض شكل النظام فقط، ومش شركة عقارية حقيقية. الأسعار والوحدات والأسماء كلها افتراضية، والبيانات اللي بتتكتب هنا مش بتتسجل ولا حد بيتواصل معاك.</div>` : ''}${sent ? '<div class="okb">وصلنا طلبك، هنتواصل معاك قريب</div>' : ''}${err ? `<div class="err">${esc(err)}</div>` : ''}
 <div class="grid">${us.map(x => `<div class="card unit">${x.has_img ? `<img src="/u/${x.id}.jpg?v=${x.image_at || 0}" alt="${esc(x.title)}" style="width:100%;height:170px;object-fit:cover;border-radius:8px;margin-bottom:10px">` : ''}<h3>${esc(x.title)}</h3><div class="m" style="color:var(--mut)">${esc(x.project)} · ${esc(x.area)}</div><div class="price">${money(x.price)}</div><p>${x.bedrooms != null ? x.bedrooms + ' غرف · ' : ''}${x.sqm} م²${x.down_payment ? `<br>مقدم ${money(x.down_payment)}` : ''}${x.years ? ` · تقسيط ${x.years} سنين` : ''}${x.delivery ? `<br>الاستلام ${esc(x.delivery)}` : ''}</p>
-<form method="post" action="/s/${co.slug}/inquiry"><input type="hidden" name="unit_id" value="${x.id}"><input name="website" style="display:none" tabindex="-1" autocomplete="off"><input name="name" placeholder="اسمك" required><br><br><input name="phone" inputmode="tel" placeholder="رقم الموبايل" required><br><br><button>أنا مهتم</button>${co.whatsapp ? ` <a class="btn sec" href="${waLink(co.whatsapp, 'مهتم بـ ' + x.title)}" target="_blank" rel="noopener">واتساب</a>` : ''}</form></div>`).join('') || '<div class="card">مفيش وحدات متاحة حاليًا</div>'}</div>`));
+${isDemo ? '<p style="color:#7a5200;font-size:13px;margin:8px 0 0">التسجيل متوقف في النسخة التجريبية.</p>' : `<form method="post" action="/s/${co.slug}/inquiry"><input type="hidden" name="unit_id" value="${x.id}"><input name="website" style="display:none" tabindex="-1" autocomplete="off"><input name="name" placeholder="اسمك" required><br><br><input name="phone" inputmode="tel" placeholder="رقم الموبايل" required><br><br><button>أنا مهتم</button>${co.whatsapp ? ` <a class="btn sec" href="${waLink(co.whatsapp, 'مهتم بـ ' + x.title)}" target="_blank" rel="noopener">واتساب</a>` : ''}</form>`}</div>`).join('') || '<div class="card">مفيش وحدات متاحة حاليًا</div>'}</div>`));
 });
 route('POST', '/s/:slug/inquiry', async c => {
   const slug = c.url.pathname.split('/')[2]; const co = await one('SELECT * FROM companies WHERE slug=?', slug); if (!co) return c.out('غير موجود', 404);
   const back = (k, v) => c.redirect(`/s/${slug}?${k}=${encodeURIComponent(v)}`);
+  if (co.slug === DEMO_SLUG) return back('e', 'دي نسخة تجريبية، مفيش بيانات بتتسجل');
   if (c.body.website) return back('sent', 1); // honeypot
   if (limited(c.ip, 'inq', 5)) return back('e', 'طلبات كتير، جرب بعد دقيقة');
   const un = await one('SELECT * FROM units WHERE id=? AND company_id=?', c.body.unit_id, co.id);
@@ -342,7 +345,6 @@ route('POST', '/s/:slug/inquiry', async c => {
 });
 
 // ---------- demo company
-const DEMO_SLUG = 'demo';
 async function wipeCompany(cid) {
   await run('DELETE FROM tasks WHERE company_id=?', cid);
   await run('DELETE FROM activities WHERE company_id=?', cid);
@@ -498,4 +500,4 @@ if (!process.env.VERCEL) {
   const server = http.createServer(handler);
   server.listen(PORT, '0.0.0.0', () => console.log('listening ' + PORT));
   process.on('SIGTERM', () => server.close(() => pool.end()));
-}
+  }
