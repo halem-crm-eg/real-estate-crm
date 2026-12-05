@@ -2,6 +2,7 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import pg from 'pg';
+import zlib from 'node:zlib';
 // PORT is injected by the host (Render sets it).
 const PORT = +process.env.PORT || 3000;
 pg.types.setTypeParser(20, v => parseInt(v, 10)); // bigint -> number
@@ -146,7 +147,8 @@ table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:right;
 .two{display:grid;grid-template-columns:2fr 1fr;gap:16px}@media(max-width:800px){.two{grid-template-columns:1fr}}
 .auth{max-width:420px;margin:60px auto}.pub{background:linear-gradient(120deg,#0f2744,#1d4e89);color:#fff;padding:36px 20px;text-align:center}.pub h1{margin:0;font-size:28px}
 `;
-const page = (title, body, user, active = '') => `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title><style>${CSS}</style></head><body>${user ? `<header><b>CRM عقاري</b>${[['/leads', 'العملاء'], ['/tasks', 'المتابعات'], ['/units', 'الوحدات'], ['/reports', 'التقارير'], ...(user.role === 'owner' ? [['/team', 'الفريق']] : []), ['/account', 'الحساب']].map(([h, t]) => `<a class="${active === h ? 'on' : ''}" href="${h}">${t}</a>`).join('')}<span class="sp"></span><span>${esc(user.name)} · ${esc(user.company_name)}</span><form method="post" action="/logout" style="margin:0"><button class="sec sm">خروج</button></form></header>` : ''}<main>${body}</main></body></html>`;
+const page = (title, body, user, active = '') => `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><link rel="manifest" href="/manifest.webmanifest"><meta name="theme-color" content="#0b5ed7"><link rel="icon" href="/icon-192.png"><link rel="apple-touch-icon" href="/apple-touch-icon.png"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="CRM عقاري"><meta name="apple-mobile-web-app-status-bar-style" content="default"><title>${esc(title)}</title><style>${CSS}</style></head><body>${user ? `<header><b>CRM عقاري</b>${[['/leads', 'العملاء'], ['/tasks', 'المتابعات'], ['/units', 'الوحدات'], ['/reports', 'التقارير'], ...(user.role === 'owner' ? [['/team', 'الفريق']] : []), ['/account', 'الحساب']].map(([h, t]) => `<a class="${active === h ? 'on' : ''}" href="${h}">${t}</a>`).join('')}<span class="sp"></span><span>${esc(user.name)} · ${esc(user.company_name)}</span><form method="post" action="/logout" style="margin:0"><button class="sec sm">خروج</button></form></header>` : ''}<main>${body}</main>${user ? `<div id="ih" style="display:none;position:fixed;inset-inline:12px;bottom:12px;z-index:60;background:#fff;border:1px solid var(--line);border-radius:14px;padding:14px;box-shadow:0 10px 30px rgba(16,32,54,.14);font-size:13px;line-height:1.8"><b style="font-size:14px">ضيف التطبيق على شاشتك</b><div style="color:var(--mut);margin:6px 0 10px">أندرويد: من قائمة المتصفح (⋮) اختار «إضافة إلى الشاشة الرئيسية».<br>آيفون: من زر المشاركة اختار «إضافة إلى الشاشة الرئيسية».</div><button class="sm" onclick="this.closest('#ih').remove();localStorage.setItem('ih','1')">تمام</button> <button class="sm sec" onclick="this.closest('#ih').remove();localStorage.setItem('ih','1')">مش دلوقتي</button></div>` : ''}
+<script>if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js').catch(function(){});}if(!localStorage.getItem('ih')&&!window.matchMedia('(display-mode: standalone)').matches){var d=document.getElementById('ih');if(d)d.style.display='block';}</script></body></html>`;
 
 const routes = [];
 const route = (method, path, fn) => routes.push({ method, re: new RegExp('^' + path.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), fn });
@@ -176,6 +178,82 @@ const ownerOnly = fn => need(async (c, p) => c.user.role === 'owner' ? fn(c, p) 
 const setCookie = t => ({ 'set-cookie': `sid=${t}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000` });
 const newSession = async uid => { const t = crypto.randomBytes(24).toString('hex'); await run('INSERT INTO sessions VALUES(?,?,?)', t, uid, now()); return t; };
 const opts = (arr, sel) => arr.map(x => `<option ${x === sel ? 'selected' : ''}>${esc(x)}</option>`).join('');
+
+// ---------- PWA: icons, manifest, service worker, offline page
+const CRC = (() => { const t = []; for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+const crc32 = b => { let c = 0xffffffff; for (let i = 0; i < b.length; i++) c = CRC[(c ^ b[i]) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+const pngChunk = (type, data) => { const len = Buffer.alloc(4); len.writeUInt32BE(data.length); const t = Buffer.from(type); const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(Buffer.concat([t, data]))); return Buffer.concat([len, t, data, crc]); };
+const iconCache = new Map();
+function makeIcon(size, pad = 0) {
+  const key = size + ':' + pad; if (iconCache.has(key)) return iconCache.get(key);
+  const S = size * 2; // supersample
+  const buf = Buffer.alloc(S * S * 4);
+  const bg = [11, 94, 215], white = [255, 255, 255];
+  const inTri = (px, py, ax, ay, bx, by, cx, cy) => { const d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by); const d2 = (px - cx) * (by - cy) - (bx - cx) * (py - cy); const d3 = (px - ax) * (cy - ay) - (cx - ax) * (py - ay); const neg = d1 < 0 || d2 < 0 || d3 < 0, pos = d1 > 0 || d2 > 0 || d3 > 0; return !(neg && pos); };
+  const k = 1 - pad; // shrink the glyph when padded (maskable safe zone)
+  const g = (v) => 0.5 + (v - 0.5) * k;
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const u = (x + 0.5) / S, v = (y + 0.5) / S;
+    let col = bg;
+    // white house: roof + body + door cut-out
+    const roof = inTri(u, v, 0.5, g(0.2), g(0.16), g(0.52), g(0.84), g(0.52));
+    const body = u > g(0.28) && u < g(0.72) && v > g(0.5) && v < g(0.8);
+    const door = u > g(0.45) && u < g(0.55) && v > g(0.63) && v < g(0.8);
+    if ((roof || body) && !door) col = white;
+    const i = (y * S + x) * 4;
+    buf[i] = col[0]; buf[i + 1] = col[1]; buf[i + 2] = col[2]; buf[i + 3] = 255;
+  }
+  // downsample 2x
+  const out = Buffer.alloc(size * size * 4);
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    for (let c = 0; c < 4; c++) {
+      let sum = 0;
+      for (let dy = 0; dy < 2; dy++) for (let dx = 0; dx < 2; dx++) sum += buf[((y * 2 + dy) * S + (x * 2 + dx)) * 4 + c];
+      out[(y * size + x) * 4 + c] = Math.round(sum / 4);
+    }
+  }
+  const raw = Buffer.alloc((size * 4 + 1) * size);
+  for (let y = 0; y < size; y++) { raw[y * (size * 4 + 1)] = 0; out.copy(raw, y * (size * 4 + 1) + 1, y * size * 4, (y + 1) * size * 4); }
+  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(size, 0); ihdr.writeUInt32BE(size, 4); ihdr[8] = 8; ihdr[9] = 6;
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), pngChunk('IHDR', ihdr), pngChunk('IDAT', zlib.deflateSync(raw, { level: 9 })), pngChunk('IEND', Buffer.alloc(0))]);
+  iconCache.set(key, png); return png;
+}
+const sendPng = (c, buf) => { c.res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'public, max-age=604800' }); c.res.end(buf); };
+route('GET', '/icon-192.png', async c => sendPng(c, makeIcon(192)));
+route('GET', '/icon-512.png', async c => sendPng(c, makeIcon(512)));
+route('GET', '/icon-512-maskable.png', async c => sendPng(c, makeIcon(512, 0.28)));
+route('GET', '/apple-touch-icon.png', async c => sendPng(c, makeIcon(180)));
+route('GET', '/manifest.webmanifest', async c => {
+  const m = { name: 'CRM عقاري - إدارة عملاء التسويق العقاري', short_name: 'CRM عقاري', lang: 'ar', dir: 'rtl',
+    start_url: '/leads', scope: '/', display: 'standalone', display_override: ['standalone', 'fullscreen'],
+    orientation: 'portrait', background_color: '#f4f6fa', theme_color: '#0b5ed7', description: 'إدارة العملاء والمتابعات والوحدات لفريق التسويق العقاري',
+    icons: [ { src: '/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+             { src: '/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+             { src: '/icon-512-maskable.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' } ] };
+  c.res.writeHead(200, { 'content-type': 'application/manifest+json; charset=utf-8', 'cache-control': 'public, max-age=3600' });
+  c.res.end(JSON.stringify(m));
+});
+route('GET', '/sw.js', async c => {
+  const js = `const CACHE='crm-v1';
+const PRE=['/offline','/icon-192.png','/icon-512.png','/manifest.webmanifest'];
+self.addEventListener('install',e=>{e.waitUntil(caches.open(CACHE).then(c=>c.addAll(PRE)).catch(()=>{}).then(()=>self.skipWaiting()));});
+self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim()));});
+self.addEventListener('fetch',e=>{const r=e.request;if(r.method!=='GET')return;
+ if(r.mode==='navigate'){e.respondWith(fetch(r).catch(()=>caches.match('/offline')));return;}
+ e.respondWith(caches.match(r).then(h=>h||fetch(r).catch(()=>h)));});`;
+  c.res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'no-cache', 'service-worker-allowed': '/' });
+  c.res.end(js);
+});
+route('GET', '/offline', async c => {
+  const html = `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>مفيش اتصال</title><style>
+  :root{--pri:#0b5ed7;--mut:#66758a}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f4f6fa;font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;color:#16202e;padding:24px}
+  .box{background:#fff;border:1px solid #e2e7ef;border-radius:18px;padding:28px 22px;max-width:420px;text-align:center;box-shadow:0 10px 30px rgba(16,32,54,.08)}
+  .ic{width:64px;height:64px;margin:0 auto 14px;border-radius:16px;background:var(--pri);display:flex;align-items:center;justify-content:center;color:#fff;font-size:30px}
+  h1{font-size:20px;margin:0 0 8px}p{color:var(--mut);font-size:14px;line-height:1.8;margin:0 0 18px}
+  button{background:var(--pri);color:#fff;border:0;border-radius:10px;padding:12px 22px;font-size:15px;font-weight:600;cursor:pointer}
+  </style></head><body><div class="box"><div class="ic">⌂</div><h1>مفيش اتصال بالإنترنت</h1><p>التطبيق شغال لكن محتاج نت عشان يجيب بيانات العملاء. اتأكد من الشبكة وجرب تاني.</p><button onclick="location.reload()">جرب تاني</button></div></body></html>`;
+  c.out(html, 200, { 'cache-control': 'public, max-age=86400' });
+});
 
 // ---------- auth
 route('GET', '/', async c => c.user ? c.redirect('/leads') : c.redirect('/login'));
@@ -567,4 +645,4 @@ if (!process.env.VERCEL) {
   const server = http.createServer(handler);
   server.listen(PORT, '0.0.0.0', () => console.log('listening ' + PORT));
   process.on('SIGTERM', () => server.close(() => pool.end()));
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                        }
+}
