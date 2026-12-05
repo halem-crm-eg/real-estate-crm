@@ -343,12 +343,28 @@ route('POST', '/s/:slug/inquiry', async c => {
 
 // ---------- demo company
 const DEMO_SLUG = 'demo';
+async function wipeCompany(cid) {
+  await run('DELETE FROM tasks WHERE company_id=?', cid);
+  await run('DELETE FROM activities WHERE company_id=?', cid);
+  await run('DELETE FROM leads WHERE company_id=?', cid);
+  await run('DELETE FROM units WHERE company_id=?', cid);
+  await run('DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE company_id=?)', cid);
+  await run('DELETE FROM users WHERE company_id=?', cid);
+  await run('DELETE FROM companies WHERE id=?', cid);
+}
 async function seedDemo() {
   let co = await one('SELECT * FROM companies WHERE slug=?', DEMO_SLUG);
-  if (co) return co;
+  let keep = null;
+  if (co) {
+    const n = await one('SELECT (SELECT count(*) FROM users WHERE company_id=?) u, (SELECT count(*) FROM leads WHERE company_id=?) l, (SELECT count(*) FROM units WHERE company_id=?) un', co.id, co.id, co.id);
+    if (+n.u > 0 && +n.l > 0 && +n.un > 0) return co;
+    // a visitor emptied the demo company: rebuild it, but keep the same demo login so the saved password still works
+    keep = await one("SELECT email, pass FROM users WHERE company_id=? AND role='owner' ORDER BY id LIMIT 1", co.id);
+    await wipeCompany(co.id);
+  }
   const cid = await ins('INSERT INTO companies(name,slug,whatsapp,sla_minutes,created_at) VALUES(?,?,?,?,?)', 'شركة النخبة للتسويق العقاري', DEMO_SLUG, '01000000000', 15, now());
   co = await one('SELECT * FROM companies WHERE id=?', cid);
-  const owner = await ins('INSERT INTO users(company_id,name,email,pass,role,created_at) VALUES(?,?,?,?,?,?)', cid, 'مدير المبيعات', 'demo-owner@example.com', hash(crypto.randomBytes(24).toString('hex')), 'owner', now());
+  const owner = await ins('INSERT INTO users(company_id,name,email,pass,role,created_at) VALUES(?,?,?,?,?,?)', cid, 'مدير المبيعات', keep?.email || 'demo-owner@example.com', keep?.pass || hash(crypto.randomBytes(24).toString('hex')), 'owner', now());
   const s1 = await ins('INSERT INTO users(company_id,name,email,pass,role,created_at) VALUES(?,?,?,?,?,?)', cid, 'سارة سيلز', 'demo-sara@example.com', hash(crypto.randomBytes(24).toString('hex')), 'sales', now());
   const s2 = await ins('INSERT INTO users(company_id,name,email,pass,role,created_at) VALUES(?,?,?,?,?,?)', cid, 'محمد سيلز', 'demo-mo@example.com', hash(crypto.randomBytes(24).toString('hex')), 'sales', now());
   const units = [
@@ -393,7 +409,7 @@ route('GET', '/team', ownerOnly(async c => {
   const u = c.user; const us = await q('SELECT * FROM users WHERE company_id=? ORDER BY id', u.company_id); const e = c.url.searchParams.get('e'); const mm = c.url.searchParams.get('m');
   c.out(page('الفريق', `<h1>الفريق</h1>${e ? `<div class="err">${esc(e)}</div>` : ''}${mm ? `<div class="okb">${esc(mm)}</div>` : ''}<div class="card"><h2>إضافة سيلز</h2><form method="post" action="/team" class="row"><div><label>الاسم</label><input name="name" required></div><div><label>الإيميل</label><input name="email" type="email" required></div><div><label>كلمة السر</label><input name="password" type="password" minlength="8" required></div><div style="flex:0"><button>إضافة</button></div></form></div>
 <div class="card"><h2>الإعدادات</h2><form method="post" action="/settings" class="row"><div><label>مهلة الرد على العميل الجديد (دقيقة)، بعدها بيتحول لزميل</label><input type="number" name="sla" min="1" max="1440" value="${u.sla_minutes}"></div><div><label>رقم واتساب الشركة (للمعرض)</label><input name="whatsapp" value="${esc(u.whatsapp)}" placeholder="01012345678"></div><div style="flex:0"><button>حفظ</button></div></form></div>
-<div class="card"><table><thead><tr><th>الاسم</th><th>الإيميل</th><th>الدور</th><th>الحالة</th><th></th></tr></thead><tbody>${us.map(x => `<tr><td>${esc(x.name)}</td><td dir="ltr" style="text-align:right">${esc(x.email)}</td><td>${x.role === 'owner' ? 'مدير' : 'سيلز'}</td><td>${x.active ? 'شغال' : 'موقوف'}</td><td>${x.role === 'sales' ? `<form method="post" action="/team/${x.id}/toggle" style="margin:0"><button class="sm ${x.active ? 'red' : 'sec'}">${x.active ? 'إيقاف وتحويل عملائه' : 'تفعيل'}</button></form>` : ''}<form method="post" action="/team/${x.id}/password" style="margin:6px 0 0"><input type="password" name="password" minlength="8" placeholder="كلمة سر جديدة" required style="font-size:12px;padding:4px;width:150px"><button class="sm sec">تعيين</button></form></td></tr>`).join('')}</tbody></table></div>`, u, '/team'));
+<div class="card"><table><thead><tr><th>الاسم</th><th>الإيميل</th><th>الدور</th><th>الحالة</th><th></th></tr></thead><tbody>${us.map(x => `<tr><td>${esc(x.name)}</td><td dir="ltr" style="text-align:right">${esc(x.email)}</td><td>${x.role === 'owner' ? 'مدير' : 'سيلز'}</td><td>${x.active ? 'شغال' : 'موقوف'}</td><td>${x.role === 'sales' ? `<form method="post" action="/team/${x.id}/toggle" style="margin:0"><button class="sm ${x.active ? 'red' : 'sec'}">${x.active ? 'إيقاف وتحويل عملائه' : 'تفعيل'}</button></form>` : ''}${u.slug === 'demo' ? '' : `<form method="post" action="/team/${x.id}/password" style="margin:6px 0 0"><input type="password" name="password" minlength="8" placeholder="كلمة سر جديدة" required style="font-size:12px;padding:4px;width:150px"><button class="sm sec">تعيين</button></form>`}</td></tr>`).join('')}</tbody></table></div>`, u, '/team'));
 }));
 route('POST', '/team', ownerOnly(async c => {
   const { name = '', email = '', password = '' } = c.body; const em = email.trim().toLowerCase();
@@ -423,6 +439,7 @@ route('GET', '/reports', need(async c => {
 }));
 const csvCell = v => { let s = String(v ?? ''); if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; return '"' + s.replace(/"/g, '""') + '"'; };
 route('POST', '/team/:id/password', ownerOnly(async (c, p) => {
+  if (c.user.slug === DEMO_SLUG) return c.redirect('/team?e=' + encodeURIComponent('دي شركة العرض التجريبي، كلمة سرها ثابتة عن قصد'));
   const t = await one('SELECT * FROM users WHERE id=? AND company_id=?', p.id, c.user.company_id);
   const pw = c.body.password || '';
   if (!t) return c.redirect('/team?e=' + encodeURIComponent('المستخدم مش موجود'));
@@ -436,11 +453,12 @@ route('POST', '/team/:id/password', ownerOnly(async (c, p) => {
 route('GET', '/account', need(async c => {
   const u = c.user; const e = c.url.searchParams.get('m');
   c.out(page('الحساب', `<h1>الحساب</h1>${e ? `<div class="okb">${esc(e)}</div>` : ''}
-<div class="card"><h2>تغيير كلمة السر</h2><form method="post" action="/account/password"><label>كلمة السر الحالية</label><input type="password" name="old" required><br><br><label>كلمة السر الجديدة (٨ حروف على الأقل)</label><input type="password" name="new" minlength="8" required><br><br><button>حفظ</button></form></div>
+<div class="card"><h2>تغيير كلمة السر</h2>${u.slug === 'demo' ? '<p>دي شركة العرض التجريبي، كلمة سرها ثابتة عن قصد عشان رابط الدخول يفضل شغال. جرّب على شركة حقيقية لتغيير كلمة السر.</p>' : `<form method="post" action="/account/password"><label>كلمة السر الحالية</label><input type="password" name="old" required><br><br><label>كلمة السر الجديدة (٨ حروف على الأقل)</label><input type="password" name="new" minlength="8" required><br><br><button>حفظ</button></form>`}</div>
 ${u.role === 'owner' ? `<div class="card"><h2>نسخة احتياطية من بيانات الشركة</h2><p>ملف JSON فيه الوحدات والعملاء والأنشطة والمهام والفريق (بدون كلمات السر).</p><a href="/backup.json"><button class="sec">تنزيل النسخة الاحتياطية</button></a> <a href="/export.csv"><button class="sec">تصدير العملاء CSV</button></a></div>` : ''}`, u, '/account'));
 }));
 route('POST', '/account/password', need(async c => {
   const u = c.user; const back = m => c.redirect('/account?m=' + encodeURIComponent(m));
+  if (u.slug === DEMO_SLUG) return back('دي شركة العرض التجريبي، كلمة سرها ثابتة عن قصد عشان رابط الدخول يفضل شغال');
   if (!verify(c.body.old || '', u.pass)) return back('كلمة السر الحالية غلط');
   if ((c.body.new || '').length < 8) return back('كلمة السر الجديدة قصيرة');
   await run('UPDATE users SET pass=? WHERE id=?', hash(c.body.new), u.id);
