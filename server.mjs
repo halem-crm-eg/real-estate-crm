@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS activities(id BIGSERIAL PRIMARY KEY, lead_id BIGINT R
 CREATE TABLE IF NOT EXISTS tasks(id BIGSERIAL PRIMARY KEY, lead_id BIGINT REFERENCES leads(id), company_id BIGINT, user_id BIGINT, title TEXT, due_at BIGINT, done INTEGER DEFAULT 0);
 CREATE INDEX IF NOT EXISTS leads_co ON leads(company_id, owner_id);
 CREATE INDEX IF NOT EXISTS act_lead ON activities(lead_id);
+ALTER TABLE units ADD COLUMN IF NOT EXISTS image BYTEA;
+ALTER TABLE units ADD COLUMN IF NOT EXISTS image_mime TEXT;
 `);
 const STAGES = ['جديد', 'تم التواصل', 'معاينة', 'حجز', 'تعاقد', 'خسارة'];
 const SOURCES = ['فيسبوك', 'إنستجرام', 'واتساب', 'اتصال', 'معرض الوحدات', 'موقع', 'إحالة', 'أخرى'];
@@ -83,6 +85,35 @@ const rate = new Map();
 const limited = (ip, key, max, win = 60000) => { const k = ip + key, t = Date.now(); const a = (rate.get(k) || []).filter(x => t - x < win); a.push(t); rate.set(k, a); return a.length > max; };
 const parseCookies = h => Object.fromEntries((h || '').split(';').map(s => s.trim().split('=')).filter(a => a[0]).map(([k, ...v]) => [k, v.join('=')]));
 const readBody = req => new Promise(res => { let b = ''; req.on('data', d => { b += d; if (b.length > 1e5) req.destroy(); }); req.on('end', () => res(Object.fromEntries(new URLSearchParams(b)))); });
+// single-file multipart reader (unit photos), capped at 4MB
+const readFilePart = (req, ctype) => new Promise((resolve, reject) => {
+  const m = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(ctype); if (!m) return resolve(null);
+  const boundary = '--' + (m[1] || m[2]).trim();
+  const chunks = []; let size = 0;
+  req.on('data', d => { size += d.length; if (size > 4 * 1024 * 1024) { req.destroy(); return reject(new Error('too big')); } chunks.push(d); });
+  req.on('end', () => {
+    const buf = Buffer.concat(chunks);
+    const text = buf.toString('latin1');
+    let idx = text.indexOf(boundary);
+    while (idx !== -1) {
+      const start = idx + boundary.length;
+      const next = text.indexOf(boundary, start);
+      if (next === -1) break;
+      const part = buf.subarray(start + 2, next - 2);
+      const sep = part.indexOf('\r\n\r\n');
+      if (sep !== -1) {
+        const head = part.subarray(0, sep).toString('utf8');
+        if (/filename=/i.test(head) && /name="(photo|file)"/i.test(head)) {
+          const mime = (/content-type:\s*([^\r\n]+)/i.exec(head) || [])[1] || 'application/octet-stream';
+          return resolve({ mime: mime.trim(), data: part.subarray(sep + 4) });
+        }
+      }
+      idx = next;
+    }
+    resolve(null);
+  });
+  req.on('error', reject);
+});
 
 const CSS = `
 :root{--bg:#f4f6fa;--card:#fff;--ink:#16202e;--mut:#66758a;--pri:#0b5ed7;--ok:#13795b;--bad:#c0392b;--line:#e2e7ef}
@@ -107,7 +138,7 @@ table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:right;
 .two{display:grid;grid-template-columns:2fr 1fr;gap:16px}@media(max-width:800px){.two{grid-template-columns:1fr}}
 .auth{max-width:420px;margin:60px auto}.pub{background:linear-gradient(120deg,#0f2744,#1d4e89);color:#fff;padding:36px 20px;text-align:center}.pub h1{margin:0;font-size:28px}
 `;
-const page = (title, body, user, active = '') => `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title><style>${CSS}</style></head><body>${user ? `<header><b>CRM عقاري</b>${[['/leads', 'العملاء'], ['/tasks', 'المتابعات'], ['/units', 'الوحدات'], ['/reports', 'التقارير'], ...(user.role === 'owner' ? [['/team', 'الفريق']] : [])].map(([h, t]) => `<a class="${active === h ? 'on' : ''}" href="${h}">${t}</a>`).join('')}<span class="sp"></span><span>${esc(user.name)} · ${esc(user.company_name)}</span><form method="post" action="/logout" style="margin:0"><button class="sec sm">خروج</button></form></header>` : ''}<main>${body}</main></body></html>`;
+const page = (title, body, user, active = '') => `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title><style>${CSS}</style></head><body>${user ? `<header><b>CRM عقاري</b>${[['/leads', 'العملاء'], ['/tasks', 'المتابعات'], ['/units', 'الوحدات'], ['/reports', 'التقارير'], ...(user.role === 'owner' ? [['/team', 'الفريق']] : []), ['/account', 'الحساب']].map(([h, t]) => `<a class="${active === h ? 'on' : ''}" href="${h}">${t}</a>`).join('')}<span class="sp"></span><span>${esc(user.name)} · ${esc(user.company_name)}</span><form method="post" action="/logout" style="margin:0"><button class="sec sm">خروج</button></form></header>` : ''}<main>${body}</main></body></html>`;
 
 const routes = [];
 const route = (method, path, fn) => routes.push({ method, re: new RegExp('^' + path.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), fn });
@@ -117,7 +148,9 @@ const handler = async (req, res) => {
   const ip = req.headers['x-forwarded-for']?.split(',')[0] || req.socket.remoteAddress;
   const ck = parseCookies(req.headers.cookie);
   const s = ck.sid && await one('SELECT u.*, c.name AS company_name, c.slug, c.sla_minutes, c.whatsapp FROM sessions s JOIN users u ON u.id=s.user_id JOIN companies c ON c.id=u.company_id WHERE s.token=? AND u.active=1', ck.sid);
-  const ctx = { req, res, url, ip, user: s || null, body: req.method === 'POST' ? await readBody(req) : {} };
+  const ctype = String(req.headers['content-type'] || '');
+  const multipart = ctype.startsWith('multipart/form-data');
+  const ctx = { req, res, url, ip, user: s || null, body: req.method === 'POST' && !multipart ? await readBody(req) : {}, multipart, ctype };
   const out = (html, code = 200, headers = {}) => { res.writeHead(code, { 'content-type': 'text/html; charset=utf-8', 'x-content-type-options': 'nosniff', 'referrer-policy': 'same-origin', ...headers }); res.end(html); };
   ctx.out = out;
   ctx.redirect = (to, headers = {}) => { res.writeHead(303, { location: to, ...headers }); res.end(); };
@@ -138,7 +171,8 @@ const opts = (arr, sel) => arr.map(x => `<option ${x === sel ? 'selected' : ''}>
 
 // ---------- auth
 route('GET', '/', async c => c.user ? c.redirect('/leads') : c.redirect('/login'));
-route('GET', '/login', async c => c.out(page('دخول', `<div class="card auth"><h1>تسجيل الدخول</h1>${c.url.searchParams.get('e') ? '<div class="err">الإيميل أو كلمة السر غلط</div>' : ''}<form method="post" action="/login"><label>الإيميل</label><input name="email" type="email" required><br><br><label>كلمة السر</label><input name="password" type="password" required><br><br><button>دخول</button> <a href="/signup">تسجيل شركة جديدة</a></form></div>`)));
+route('GET', '/login', async c => c.out(page('دخول', `<div class="card auth"><h1>تسجيل الدخول</h1>${c.url.searchParams.get('e') ? '<div class="err">الإيميل أو كلمة السر غلط</div>' : ''}<form method="post" action="/login"><label>الإيميل</label><input name="email" type="email" required><br><br><label>كلمة السر</label><input name="password" type="password" required><br><br><button>دخول</button> <a href="/signup">تسجيل شركة جديدة</a> · <a href="/forgot">نسيت كلمة السر</a></form>
+<form method="post" action="/demo" style="margin-top:14px;border-top:1px solid var(--line);padding-top:14px"><button class="sec" style="width:100%">جرب ببيانات تجريبية</button><p class="m" style="color:var(--mut);margin:8px 0 0;font-size:12px">يفتحك على شركة نموذجية فيها وحدات وعملاء وسيلز جاهزين للتجربة</p></form></div>`)));
 route('POST', '/login', async c => {
   if (limited(c.ip, 'login', 10)) return c.out('محاولات كتير، استنى دقيقة', 429);
   const u = await one('SELECT * FROM users WHERE email=? AND active=1', (c.body.email || '').trim().toLowerCase());
@@ -192,7 +226,10 @@ route('GET', '/leads/:id', need(async (c, p) => {
 <div class="card"><h2>المتابعات</h2><form method="post" action="/leads/${l.id}/task" class="row"><div style="flex:3"><label>المطلوب</label><input name="title" required placeholder="اتصل بيه بعد المعاينة"></div><div><label>الموعد</label><input type="datetime-local" name="due" required></div><div style="flex:0"><button>إضافة</button></div></form>
 <table><tbody>${tasks.map(t => `<tr><td>${t.done ? '✔ ' : ''}${esc(t.title)}</td><td>${fmtDate(t.due_at)}${!t.done && t.due_at < now() ? ' <span class="tag bad">متأخرة</span>' : ''}</td><td>${t.done ? '' : `<form method="post" action="/tasks/${t.id}/done" style="margin:0"><button class="sm sec">تم</button></form>`}</td></tr>`).join('') || '<tr><td>مفيش متابعات</td></tr>'}</tbody></table></div>
 <div class="card"><h2>السجل</h2><table><tbody>${acts.map(a => `<tr><td><span class="tag">${esc(a.kind)}</span></td><td>${esc(a.body)}</td><td>${esc(a.uname || '')}</td><td>${fmtDate(a.created_at)}</td></tr>`).join('') || '<tr><td>لسه مفيش تواصل</td></tr>'}</tbody></table></div></div>
-<div><div class="card"><h2>البيانات</h2><p>الموبايل: <b dir="ltr">${esc(l.phone)}</b><br>المصدر: ${esc(l.source)} ${esc(l.campaign)}<br>المسؤول: <b>${esc(l.owner_name || '—')}</b><br>اتسجل: ${fmtDate(l.created_at)}<br>أول تواصل: ${fmtDate(l.first_contact_at)}${l.unit_title ? `<br>سأل عن: ${esc(l.unit_title)}` : ''}${l.note ? `<br>ملاحظة: ${esc(l.note)}` : ''}</p></div>
+<div><div class="card"><h2>البيانات</h2><p>الموبايل: <b dir="ltr">${esc(l.phone)}</b><br>المصدر: ${esc(l.source)} ${esc(l.campaign)}<br>المسؤول: <b>${esc(l.owner_name || '—')}</b><br>اتسجل: ${fmtDate(l.created_at)}<br>أول تواصل: ${fmtDate(l.first_contact_at)}${l.unit_title ? `<br>سأل عن: ${esc(l.unit_title)}` : ''}${l.note ? `<br>ملاحظة: ${esc(l.note)}` : ''}</p>
+<details style="margin-top:10px"><summary style="cursor:pointer;color:var(--pri)">تعديل بيانات العميل</summary>
+<form method="post" action="/leads/${l.id}/edit" style="margin-top:8px"><label>الاسم</label><input name="name" value="${esc(l.name)}" required><label>الموبايل</label><input name="phone" value="${esc(l.phone)}" required><label>المصدر</label><select name="source">${opts(SOURCES, l.source)}</select><label>الحملة</label><input name="campaign" value="${esc(l.campaign)}"><label>ملاحظة</label><input name="note" value="${esc(l.note)}"><br><br><button class="sm">حفظ التعديل</button></form></details>
+${(u.role === 'owner' || l.owner_id === u.id) ? `<form method="post" action="/leads/${l.id}/delete" style="margin-top:10px" onsubmit="return confirm('متأكد من حذف العميل نهائيا؟')"><button class="sm red">حذف العميل</button></form>` : ''}</div>
 <div class="card"><h2>المرحلة</h2><form method="post" action="/leads/${l.id}/stage"><select name="stage">${opts(STAGES, l.stage)}</select><br><br><label>سبب الخسارة (لو خسارة)</label><input name="lost_reason" value="${esc(l.lost_reason)}"><br><br><button>تحديث</button></form></div>
 ${u.role === 'owner' ? `<div class="card"><h2>نقل العميل لموظف تاني</h2><form method="post" action="/leads/${l.id}/assign"><select name="owner_id">${team.map(t => `<option value="${t.id}" ${t.id === l.owner_id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select><br><br><button class="sec">نقل</button></form></div>` : ''}
 </div></div>`, u, '/leads'));
@@ -218,6 +255,25 @@ route('POST', '/leads/:id/assign', withLead(async (c, l) => {
   if (t) { await run('UPDATE leads SET owner_id=?, assigned_at=? WHERE id=?', t.id, now(), l.id); await run('INSERT INTO activities(lead_id,company_id,user_id,kind,body,created_at) VALUES(?,?,?,?,?,?)', l.id, l.company_id, c.user.id, 'نظام', `اتنقل إلى ${t.name}`, now()); }
   c.redirect('/leads/' + l.id);
 }));
+route('POST', '/leads/:id/edit', withLead(async (c, l) => {
+  const b = c.body;
+  const name = (b.name || '').trim().slice(0, 80); const ph = normPhone(b.phone);
+  const back = m => c.redirect('/leads/' + l.id + '?e=' + encodeURIComponent(m));
+  if (!name) return back('الاسم مطلوب');
+  if (!ph) return back('رقم الموبايل غير صحيح');
+  if (ph !== l.phone) { const dup = await one('SELECT id FROM leads WHERE company_id=? AND phone=? AND id<>?', l.company_id, ph, l.id); if (dup) return back('الرقم ده مسجل لعميل تاني'); }
+  const src = SOURCES.includes(b.source) ? b.source : l.source;
+  await run('UPDATE leads SET name=?, phone=?, source=?, campaign=?, note=? WHERE id=?', name, ph, src, (b.campaign || '').slice(0, 80), (b.note || '').slice(0, 500), l.id);
+  await run('INSERT INTO activities(lead_id,company_id,user_id,kind,body,created_at) VALUES(?,?,?,?,?,?)', l.id, l.company_id, c.user.id, 'نظام', 'اتعدلت بيانات العميل', now());
+  c.redirect('/leads/' + l.id);
+}));
+route('POST', '/leads/:id/delete', withLead(async (c, l) => {
+  if (!(c.user.role === 'owner' || l.owner_id === c.user.id)) return c.out(page('ممنوع', '<div class="err">مش مسموح تحذف العميل ده</div>', c.user), 403);
+  await run('DELETE FROM tasks WHERE lead_id=?', l.id);
+  await run('DELETE FROM activities WHERE lead_id=?', l.id);
+  await run('DELETE FROM leads WHERE id=? AND company_id=?', l.id, l.company_id);
+  c.redirect('/leads?m=' + encodeURIComponent('اتحذف العميل ' + l.name));
+}));
 route('POST', '/leads/:id/task', withLead(async (c, l) => {
   const due = cairoToEpoch(c.body.due);
   if (!c.body.title?.trim() || !due) return c.redirect('/leads/' + l.id);
@@ -233,11 +289,11 @@ route('POST', '/tasks/:id/done', need(async (c, p) => { const t = await one('SEL
 
 // ---------- units + public showcase
 route('GET', '/units', need(async c => {
-  const u = c.user; const us = await q('SELECT * FROM units WHERE company_id=? ORDER BY id DESC', u.company_id); const owner = u.role === 'owner';
+  const u = c.user; const us = await q('SELECT *, (image IS NOT NULL) AS has_img FROM units WHERE company_id=? ORDER BY id DESC', u.company_id); const owner = u.role === 'owner';
   c.out(page('الوحدات', `<h1>مخزون الوحدات</h1>
 <div class="card"><b>رابط معرض الشركة العام:</b> <a href="/s/${u.slug}" target="_blank"><span dir="ltr">/s/${u.slug}</span></a> <span class="m" style="color:var(--mut)">(الوحدات المنشورة والمتاحة بس بتظهر فيه)</span></div>
 ${owner ? `<div class="card"><h2>إضافة وحدة</h2><form method="post" action="/units"><div class="row"><div><label>عنوان الوحدة</label><input name="title" required placeholder="شقة ٣ غرف تشطيب كامل"></div><div><label>المشروع / الكمبوند</label><input name="project" required></div><div><label>المنطقة</label><input name="area" required placeholder="التجمع الخامس"></div></div><br><div class="row"><div><label>غرف</label><input type="number" name="bedrooms" min="0"></div><div><label>المساحة م²</label><input type="number" name="sqm" min="1" required></div><div><label>السعر (ج.م)</label><input type="number" name="price" min="1" required></div><div><label>المقدم (ج.م)</label><input type="number" name="down_payment" min="0"></div><div><label>سنين التقسيط</label><input type="number" name="years" min="0"></div><div><label>الاستلام</label><input name="delivery" placeholder="٢٠٢٨"></div><div style="flex:0"><button>إضافة</button></div></div></form></div>` : ''}
-<div class="card"><table><thead><tr><th>الوحدة</th><th>المشروع</th><th>المساحة</th><th>السعر</th><th>الحالة</th><th>في المعرض</th>${owner ? '<th></th>' : ''}</tr></thead><tbody>${us.map(x => `<tr><td>${esc(x.title)}</td><td>${esc(x.project)} · ${esc(x.area)}</td><td>${x.sqm} م²</td><td>${money(x.price)}</td><td><span class="tag ${x.status === 'متاح' ? 'ok' : 'bad'}">${esc(x.status)}</span></td><td>${x.published ? 'منشورة' : 'مخفية'}</td>${owner ? `<td><form method="post" action="/units/${x.id}" style="margin:0;display:flex;gap:4px"><select name="status">${opts(['متاح', 'محجوز', 'مباع'], x.status)}</select><select name="published"><option value="1" ${x.published ? 'selected' : ''}>نشر</option><option value="0" ${!x.published ? 'selected' : ''}>إخفاء</option></select><button class="sm sec">حفظ</button></form></td>` : ''}</tr>`).join('') || '<tr><td colspan="7">لسه مفيش وحدات</td></tr>'}</tbody></table></div>`, u, '/units'));
+<div class="card"><table><thead><tr><th>الوحدة</th><th>المشروع</th><th>المساحة</th><th>السعر</th><th>الحالة</th><th>في المعرض</th>${owner ? '<th></th>' : ''}</tr></thead><tbody>${us.map(x => `<tr><td>${x.has_img ? `<img src="/u/${x.id}.jpg" alt="" style="width:56px;height:42px;object-fit:cover;border-radius:6px;vertical-align:middle;margin-inline-end:6px">` : ''}${esc(x.title)}${owner ? `<form method="post" action="/units/${x.id}/image" enctype="multipart/form-data" style="margin-top:6px;display:flex;gap:4px;align-items:center"><input type="file" name="photo" accept="image/png,image/jpeg,image/webp" required style="font-size:12px;width:150px;padding:2px"><button class="sm sec">رفع صورة</button></form>` : ''}</td><td>${esc(x.project)} · ${esc(x.area)}</td><td>${x.sqm} م²</td><td>${money(x.price)}</td><td><span class="tag ${x.status === 'متاح' ? 'ok' : 'bad'}">${esc(x.status)}</span></td><td>${x.published ? 'منشورة' : 'مخفية'}</td>${owner ? `<td><form method="post" action="/units/${x.id}" style="margin:0;display:flex;gap:4px"><select name="status">${opts(['متاح', 'محجوز', 'مباع'], x.status)}</select><select name="published"><option value="1" ${x.published ? 'selected' : ''}>نشر</option><option value="0" ${!x.published ? 'selected' : ''}>إخفاء</option></select><button class="sm sec">حفظ</button></form></td>` : ''}</tr>`).join('') || '<tr><td colspan="7">لسه مفيش وحدات</td></tr>'}</tbody></table></div>`, u, '/units'));
 }));
 const int = v => { const n = parseInt(v, 10); return Number.isFinite(n) && n >= 0 ? n : null; };
 route('POST', '/units', ownerOnly(async c => {
@@ -246,13 +302,31 @@ route('POST', '/units', ownerOnly(async c => {
   c.redirect('/units');
 }));
 route('POST', '/units/:id', ownerOnly(async (c, p) => { if (['متاح', 'محجوز', 'مباع'].includes(c.body.status)) await run('UPDATE units SET status=?, published=? WHERE id=? AND company_id=?', c.body.status, c.body.published === '0' ? 0 : 1, p.id, c.user.company_id); c.redirect('/units'); }));
+route('POST', '/units/:id/image', ownerOnly(async (c, p) => {
+  const un = await one('SELECT id FROM units WHERE id=? AND company_id=?', p.id, c.user.company_id);
+  if (!un) return c.redirect('/units');
+  let part = null;
+  try { part = await readFilePart(c.req, c.ctype); } catch (e) { return c.redirect('/units?e=' + encodeURIComponent('الصورة كبيرة، أقصى حجم 4 ميجا')); }
+  if (!part || !part.data?.length) return c.redirect('/units?e=' + encodeURIComponent('مفيش صورة'));
+  const mime = part.mime === 'image/jpg' ? 'image/jpeg' : part.mime;
+  if (!['image/png', 'image/jpeg', 'image/webp'].includes(mime)) return c.redirect('/units?e=' + encodeURIComponent('الصيغة مش مدعومة، استخدم JPG أو PNG'));
+  await run('UPDATE units SET image=?, image_mime=? WHERE id=? AND company_id=?', part.data, mime, un.id, c.user.company_id);
+  c.redirect('/units');
+}));
+route('GET', '/u/:id', async c => {
+  const raw = c.url.pathname.split('/')[2] || ''; const id = raw.replace(/\.[a-z]+$/i, '');
+  const un = await one('SELECT image, image_mime FROM units WHERE id=?', id);
+  if (!un || !un.image) return c.out('مفيش صورة', 404);
+  c.res.writeHead(200, { 'content-type': un.image_mime || 'image/jpeg', 'cache-control': 'public, max-age=86400', 'x-content-type-options': 'nosniff' });
+  c.res.end(un.image);
+});
 route('GET', '/s/:slug', async c => {
   const slug = c.url.pathname.split('/')[2]; const co = await one('SELECT * FROM companies WHERE slug=?', slug);
   if (!co) return c.out(page('غير موجود', '<div class="card">المعرض غير موجود</div>'), 404);
-  const us = await q(`SELECT * FROM units WHERE company_id=? AND published=1 AND status='متاح' ORDER BY id DESC`, co.id);
+  const us = await q(`SELECT *, (image IS NOT NULL) AS has_img FROM units WHERE company_id=? AND published=1 AND status='متاح' ORDER BY id DESC`, co.id);
   const sent = c.url.searchParams.get('sent'), err = c.url.searchParams.get('e');
   c.out(page(co.name + ' | وحدات متاحة', `<div class="pub" style="margin:-20px -16px 20px"><h1>${esc(co.name)}</h1><p>وحدات متاحة للبيع، سيب بياناتك ومستشارنا يتواصل معاك</p></div>${sent ? '<div class="okb">وصلنا طلبك، هنتواصل معاك قريب</div>' : ''}${err ? `<div class="err">${esc(err)}</div>` : ''}
-<div class="grid">${us.map(x => `<div class="card unit"><h3>${esc(x.title)}</h3><div class="m" style="color:var(--mut)">${esc(x.project)} · ${esc(x.area)}</div><div class="price">${money(x.price)}</div><p>${x.bedrooms != null ? x.bedrooms + ' غرف · ' : ''}${x.sqm} م²${x.down_payment ? `<br>مقدم ${money(x.down_payment)}` : ''}${x.years ? ` · تقسيط ${x.years} سنين` : ''}${x.delivery ? `<br>الاستلام ${esc(x.delivery)}` : ''}</p>
+<div class="grid">${us.map(x => `<div class="card unit">${x.has_img ? `<img src="/u/${x.id}.jpg" alt="${esc(x.title)}" style="width:100%;height:170px;object-fit:cover;border-radius:8px;margin-bottom:10px">` : ''}<h3>${esc(x.title)}</h3><div class="m" style="color:var(--mut)">${esc(x.project)} · ${esc(x.area)}</div><div class="price">${money(x.price)}</div><p>${x.bedrooms != null ? x.bedrooms + ' غرف · ' : ''}${x.sqm} م²${x.down_payment ? `<br>مقدم ${money(x.down_payment)}` : ''}${x.years ? ` · تقسيط ${x.years} سنين` : ''}${x.delivery ? `<br>الاستلام ${esc(x.delivery)}` : ''}</p>
 <form method="post" action="/s/${co.slug}/inquiry"><input type="hidden" name="unit_id" value="${x.id}"><input name="website" style="display:none" tabindex="-1" autocomplete="off"><input name="name" placeholder="اسمك" required><br><br><input name="phone" inputmode="tel" placeholder="رقم الموبايل" required><br><br><button>أنا مهتم</button>${co.whatsapp ? ` <a class="btn sec" href="${waLink(co.whatsapp, 'مهتم بـ ' + x.title)}" target="_blank" rel="noopener">واتساب</a>` : ''}</form></div>`).join('') || '<div class="card">مفيش وحدات متاحة حاليًا</div>'}</div>`));
 });
 route('POST', '/s/:slug/inquiry', async c => {
@@ -266,12 +340,59 @@ route('POST', '/s/:slug/inquiry', async c => {
   back('sent', 1);
 });
 
+// ---------- demo company
+const DEMO_SLUG = 'demo';
+async function seedDemo() {
+  let co = await one('SELECT * FROM companies WHERE slug=?', DEMO_SLUG);
+  if (co) return co;
+  const cid = await ins('INSERT INTO companies(name,slug,whatsapp,sla_minutes,created_at) VALUES(?,?,?,?,?)', 'شركة النخبة للتسويق العقاري', DEMO_SLUG, '01000000000', 15, now());
+  co = await one('SELECT * FROM companies WHERE id=?', cid);
+  const owner = await ins('INSERT INTO users(company_id,name,email,pass,role,created_at) VALUES(?,?,?,?,?,?)', cid, 'مدير المبيعات', 'demo-owner@example.com', hash(crypto.randomBytes(24).toString('hex')), 'owner', now());
+  const s1 = await ins('INSERT INTO users(company_id,name,email,pass,role,created_at) VALUES(?,?,?,?,?,?)', cid, 'سارة سيلز', 'demo-sara@example.com', hash(crypto.randomBytes(24).toString('hex')), 'sales', now());
+  const s2 = await ins('INSERT INTO users(company_id,name,email,pass,role,created_at) VALUES(?,?,?,?,?,?)', cid, 'محمد سيلز', 'demo-mo@example.com', hash(crypto.randomBytes(24).toString('hex')), 'sales', now());
+  const units = [
+    ['شقة 3 غرف - النخيل', 'كمبوند النخيل', 'التجمع الخامس', 3, 140, 4500000, 450000, 7, '2027'],
+    ['شقة 2 غرف - الياسمين', 'كمبوند الياسمين', 'الشيخ زايد', 2, 105, 3200000, 320000, 6, '2026'],
+    ['فيلا تاون هاوس', 'كمبوند بالم هيلز', 'أكتوبر', 4, 220, 9800000, 1200000, 8, '2028'],
+    ['مكتب إداري 90 م', 'برج النيل بلازا', 'المعادي', 0, 90, 5200000, 800000, 5, '2026']
+  ];
+  const uids = [];
+  for (const x of units) uids.push(await ins('INSERT INTO units(company_id,title,project,area,bedrooms,sqm,price,down_payment,years,delivery,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)', cid, x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8], now()));
+  const rows = [
+    ['أحمد سمير', '01011112222', 'فيسبوك', 'كمبوند النخيل', 'جديد', s1, 0],
+    ['منى فؤاد', '01111113333', 'إنستجرام', 'كمبوند الياسمين', 'جديد', s2, 0],
+    ['خالد عبد الله', '01211114444', 'واتساب', 'بالم هيلز', 'تم التواصل', s1, 1],
+    ['هدى مصطفى', '01511115555', 'اتصال', '', 'تم التواصل', s2, 1],
+    ['طارق حسن', '01011116666', 'فيسبوك', 'النخيل', 'معاينة', s1, 2],
+    ['نورهان علي', '01111117777', 'معرض الوحدات', 'الياسمين', 'معاينة', s2, 2],
+    ['سيد إبراهيم', '01211118888', 'إحالة', 'بالم هيلز', 'حجز', s1, 3],
+    ['رانيا يوسف', '01511119999', 'موقع', '', 'تعاقد', s2, 4],
+    ['محمود فتحي', '01011110000', 'فيسبوك', 'النخيل', 'خسارة', s1, 5],
+    ['إيمان صابر', '01111110001', 'إنستجرام', 'الياسمين', 'خسارة', s2, 5]
+  ];
+  for (const r of rows) {
+    const assigned = now() - (r[6] === 0 ? 60 * 60 * 3 : 60 * 60 * 26);
+    const lid = await ins('INSERT INTO leads(company_id,name,phone,source,campaign,stage,lost_reason,owner_id,assigned_at,first_contact_at,unit_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+      cid, r[0], r[1], r[2], r[3], r[4], r[4] === 'خسارة' ? 'السعر أعلى من ميزانيته' : '', r[5], assigned, r[6] > 0 ? assigned + 900 : null, uids[r[6] % uids.length], assigned);
+    if (r[6] > 0) await run('INSERT INTO activities(lead_id,company_id,user_id,kind,body,created_at) VALUES(?,?,?,?,?,?)', lid, cid, r[5], 'اتصال', 'اتكلمنا معاه وحددنا معاد', assigned + 900);
+    if (r[4] === 'معاينة' || r[4] === 'حجز' || r[4] === 'تعاقد') await run('INSERT INTO tasks(lead_id,company_id,user_id,title,due_at) VALUES(?,?,?,?,?)', lid, cid, r[5], 'متابعة بعد المعاينة', now() + 86400);
+  }
+  return co;
+}
+route('POST', '/demo', async c => {
+  if (limited(c.ip, 'demo', 20)) return c.out('محاولات كتير، استنى دقيقة', 429);
+  const co = await seedDemo();
+  const u = await one("SELECT * FROM users WHERE company_id=? AND role='owner' ORDER BY id LIMIT 1", co.id);
+  if (!u) return c.redirect('/login');
+  c.redirect('/leads', setCookie(await newSession(u.id)));
+});
+
 // ---------- team, reports, export
 route('GET', '/team', ownerOnly(async c => {
-  const u = c.user; const us = await q('SELECT * FROM users WHERE company_id=? ORDER BY id', u.company_id); const e = c.url.searchParams.get('e');
-  c.out(page('الفريق', `<h1>الفريق</h1>${e ? `<div class="err">${esc(e)}</div>` : ''}<div class="card"><h2>إضافة سيلز</h2><form method="post" action="/team" class="row"><div><label>الاسم</label><input name="name" required></div><div><label>الإيميل</label><input name="email" type="email" required></div><div><label>كلمة السر</label><input name="password" type="password" minlength="8" required></div><div style="flex:0"><button>إضافة</button></div></form></div>
+  const u = c.user; const us = await q('SELECT * FROM users WHERE company_id=? ORDER BY id', u.company_id); const e = c.url.searchParams.get('e'); const mm = c.url.searchParams.get('m');
+  c.out(page('الفريق', `<h1>الفريق</h1>${e ? `<div class="err">${esc(e)}</div>` : ''}${mm ? `<div class="okb">${esc(mm)}</div>` : ''}<div class="card"><h2>إضافة سيلز</h2><form method="post" action="/team" class="row"><div><label>الاسم</label><input name="name" required></div><div><label>الإيميل</label><input name="email" type="email" required></div><div><label>كلمة السر</label><input name="password" type="password" minlength="8" required></div><div style="flex:0"><button>إضافة</button></div></form></div>
 <div class="card"><h2>الإعدادات</h2><form method="post" action="/settings" class="row"><div><label>مهلة الرد على العميل الجديد (دقيقة)، بعدها بيتحول لزميل</label><input type="number" name="sla" min="1" max="1440" value="${u.sla_minutes}"></div><div><label>رقم واتساب الشركة (للمعرض)</label><input name="whatsapp" value="${esc(u.whatsapp)}" placeholder="01012345678"></div><div style="flex:0"><button>حفظ</button></div></form></div>
-<div class="card"><table><thead><tr><th>الاسم</th><th>الإيميل</th><th>الدور</th><th>الحالة</th><th></th></tr></thead><tbody>${us.map(x => `<tr><td>${esc(x.name)}</td><td dir="ltr" style="text-align:right">${esc(x.email)}</td><td>${x.role === 'owner' ? 'مدير' : 'سيلز'}</td><td>${x.active ? 'شغال' : 'موقوف'}</td><td>${x.role === 'sales' ? `<form method="post" action="/team/${x.id}/toggle" style="margin:0"><button class="sm ${x.active ? 'red' : 'sec'}">${x.active ? 'إيقاف وتحويل عملائه' : 'تفعيل'}</button></form>` : ''}</td></tr>`).join('')}</tbody></table></div>`, u, '/team'));
+<div class="card"><table><thead><tr><th>الاسم</th><th>الإيميل</th><th>الدور</th><th>الحالة</th><th></th></tr></thead><tbody>${us.map(x => `<tr><td>${esc(x.name)}</td><td dir="ltr" style="text-align:right">${esc(x.email)}</td><td>${x.role === 'owner' ? 'مدير' : 'سيلز'}</td><td>${x.active ? 'شغال' : 'موقوف'}</td><td>${x.role === 'sales' ? `<form method="post" action="/team/${x.id}/toggle" style="margin:0"><button class="sm ${x.active ? 'red' : 'sec'}">${x.active ? 'إيقاف وتحويل عملائه' : 'تفعيل'}</button></form>` : ''}<form method="post" action="/team/${x.id}/password" style="margin:6px 0 0"><input type="password" name="password" minlength="8" placeholder="كلمة سر جديدة" required style="font-size:12px;padding:4px;width:150px"><button class="sm sec">تعيين</button></form></td></tr>`).join('')}</tbody></table></div>`, u, '/team'));
 }));
 route('POST', '/team', ownerOnly(async c => {
   const { name = '', email = '', password = '' } = c.body; const em = email.trim().toLowerCase();
@@ -300,6 +421,52 @@ route('GET', '/reports', need(async c => {
 <div class="card"><h2>أسباب الخسارة</h2><table><tbody>${lost.map(r => `<tr><td>${esc(r.lost_reason)}</td><td>${r.n}</td></tr>`).join('') || '<tr><td>مفيش</td></tr>'}</tbody></table></div>`, u, '/reports'));
 }));
 const csvCell = v => { let s = String(v ?? ''); if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; return '"' + s.replace(/"/g, '""') + '"'; };
+route('POST', '/team/:id/password', ownerOnly(async (c, p) => {
+  const t = await one('SELECT * FROM users WHERE id=? AND company_id=?', p.id, c.user.company_id);
+  const pw = c.body.password || '';
+  if (!t) return c.redirect('/team?e=' + encodeURIComponent('المستخدم مش موجود'));
+  if (pw.length < 8) return c.redirect('/team?e=' + encodeURIComponent('كلمة السر قصيرة، ٨ حروف على الأقل'));
+  await run('UPDATE users SET pass=? WHERE id=?', hash(pw), t.id);
+  const tok = parseCookies(c.req.headers.cookie).sid;
+  if (t.id === c.user.id) await run('DELETE FROM sessions WHERE user_id=? AND token<>?', t.id, tok);
+  else await run('DELETE FROM sessions WHERE user_id=?', t.id);
+  c.redirect('/team?m=' + encodeURIComponent('اتغيرت كلمة السر لـ ' + t.name));
+}));
+route('GET', '/account', need(async c => {
+  const u = c.user; const e = c.url.searchParams.get('m');
+  c.out(page('الحساب', `<h1>الحساب</h1>${e ? `<div class="okb">${esc(e)}</div>` : ''}
+<div class="card"><h2>تغيير كلمة السر</h2><form method="post" action="/account/password"><label>كلمة السر الحالية</label><input type="password" name="old" required><br><br><label>كلمة السر الجديدة (٨ حروف على الأقل)</label><input type="password" name="new" minlength="8" required><br><br><button>حفظ</button></form></div>
+${u.role === 'owner' ? `<div class="card"><h2>نسخة احتياطية من بيانات الشركة</h2><p>ملف JSON فيه الوحدات والعملاء والأنشطة والمهام والفريق (بدون كلمات السر).</p><a href="/backup.json"><button class="sec">تنزيل النسخة الاحتياطية</button></a> <a href="/export.csv"><button class="sec">تصدير العملاء CSV</button></a></div>` : ''}`, u, '/account'));
+}));
+route('POST', '/account/password', need(async c => {
+  const u = c.user; const back = m => c.redirect('/account?m=' + encodeURIComponent(m));
+  if (!verify(c.body.old || '', u.pass)) return back('كلمة السر الحالية غلط');
+  if ((c.body.new || '').length < 8) return back('كلمة السر الجديدة قصيرة');
+  await run('UPDATE users SET pass=? WHERE id=?', hash(c.body.new), u.id);
+  const tok = parseCookies(c.req.headers.cookie).sid;
+  await run('DELETE FROM sessions WHERE user_id=? AND token<>?', u.id, tok);
+  back('اتغيرت كلمة السر');
+}));
+route('GET', '/forgot', async c => c.out(page('نسيت كلمة السر', `<div class="card auth"><h1>نسيت كلمة السر</h1>${c.url.searchParams.get('sent') ? '<div class="okb">لو الإيميل ده مسجل عندنا، مدير حساب الشركة هو اللي بيغير كلمة السر من صفحة «الفريق» أو من صفحته الشخصية. كلم مدير الحساب وهيعملهالك في دقيقة.</div>' : ''}<form method="post" action="/forgot"><label>الإيميل</label><input name="email" type="email" required><br><br><button>إرسال</button></form><p style="color:var(--mut);font-size:13px">مفيش إيميل تلقائي لسه، فالتغيير بيتم عن طريق مدير الحساب.</p></div>`)));
+route('POST', '/forgot', async c => {
+  if (limited(c.ip, 'forgot', 10)) return c.out('محاولات كتير، استنى دقيقة', 429);
+  c.redirect('/forgot?sent=1');
+});
+route('GET', '/backup.json', ownerOnly(async c => {
+  const co = await one('SELECT id, name, slug, whatsapp, sla_minutes, created_at FROM companies WHERE id=?', c.user.company_id);
+  const data = {
+    exported_at: new Date().toISOString(), app: 'CRM عقاري', company: co,
+    users: await q('SELECT id, name, email, role, active, created_at FROM users WHERE company_id=? ORDER BY id', c.user.company_id),
+    units: await q('SELECT id, title, project, area, bedrooms, sqm, price, down_payment, years, delivery, status, published, created_at, (image IS NOT NULL) AS has_image FROM units WHERE company_id=? ORDER BY id', c.user.company_id),
+    leads: await q('SELECT * FROM leads WHERE company_id=? ORDER BY id', c.user.company_id),
+    activities: await q('SELECT * FROM activities WHERE company_id=? ORDER BY id', c.user.company_id),
+    tasks: await q('SELECT * FROM tasks WHERE company_id=? ORDER BY id', c.user.company_id)
+  };
+  const body = JSON.stringify(data, null, 2);
+  const fname = 'backup-' + co.slug + '-' + new Date().toISOString().slice(0, 10) + '.json';
+  c.res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'content-disposition': `attachment; filename="${fname}"`, 'cache-control': 'no-store' });
+  c.res.end(body);
+}));
 route('GET', '/export.csv', ownerOnly(async c => {
   const rows = await q(`SELECT l.*, o.name oname FROM leads l LEFT JOIN users o ON o.id=l.owner_id WHERE l.company_id=? ORDER BY l.id`, c.user.company_id);
   const head = ['الاسم', 'الموبايل', 'المصدر', 'الحملة', 'المرحلة', 'سبب الخسارة', 'المسؤول', 'تاريخ التسجيل', 'ملاحظة'];
@@ -312,4 +479,4 @@ if (!process.env.VERCEL) {
   const server = http.createServer(handler);
   server.listen(PORT, '0.0.0.0', () => console.log('listening ' + PORT));
   process.on('SIGTERM', () => server.close(() => pool.end()));
-                                                                                                                                                                                                                                                                                                                                                                                                                   }
+                              }
