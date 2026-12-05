@@ -127,7 +127,7 @@ const readFilePart = (req, ctype) => new Promise((resolve, reject) => {
 const CSS = `
 :root{--bg:#f4f6fa;--card:#fff;--ink:#16202e;--mut:#66758a;--pri:#0b5ed7;--ok:#13795b;--bad:#c0392b;--line:#e2e7ef}
 *{box-sizing:border-box}body{margin:0;font-family:Tahoma,"Segoe UI",system-ui,sans-serif;background:var(--bg);color:var(--ink);line-height:1.6}
-a{color:var(--pri);text-decoration:none}header{background:#0f2744;color:#fff;padding:0 20px;display:flex;align-items:center;gap:18px;height:54px;flex-wrap:wrap}
+a{color:var(--pri);text-decoration:none}header{background:#0f2744;color:#fff;padding:6px 20px;display:flex;align-items:center;gap:10px 18px;min-height:54px;flex-wrap:wrap}
 header a{color:#cfe0ff}header a.on{color:#fff;font-weight:700}header .sp{flex:1}header b{font-size:18px}
 main{max-width:1280px;margin:20px auto;padding:0 16px}h1{font-size:22px;margin:0 0 14px}h2{font-size:17px;margin:0 0 10px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px}
@@ -145,6 +145,7 @@ table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:right;
 .err{background:#fde8e5;color:var(--bad);padding:10px;border-radius:8px;margin-bottom:12px}.okb{background:#e0f4ec;color:var(--ok);padding:10px;border-radius:8px;margin-bottom:12px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:14px}.unit h3{margin:0 0 6px}.price{font-size:20px;font-weight:700;color:var(--pri)}
 .two{display:grid;grid-template-columns:2fr 1fr;gap:16px}@media(max-width:800px){.two{grid-template-columns:1fr}}
+@media(max-width:560px){header{padding:6px 12px;gap:8px 12px}header b{font-size:16px}header a,header span{font-size:14px}main{margin:14px auto}h1{font-size:20px}.card{padding:12px}}
 .auth{max-width:420px;margin:60px auto}.pub{background:linear-gradient(120deg,#0f2744,#1d4e89);color:#fff;padding:36px 20px;text-align:center}.pub h1{margin:0;font-size:28px}
 `;
 const page = (title, body, user, active = '') => `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><link rel="manifest" href="/manifest.webmanifest"><meta name="theme-color" content="#0b5ed7"><link rel="icon" href="/icon-192.png"><link rel="apple-touch-icon" href="/apple-touch-icon.png"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="CRM عقاري"><meta name="apple-mobile-web-app-status-bar-style" content="default"><title>${esc(title)}</title><style>${CSS}</style></head><body>${user ? `<header><b>CRM عقاري</b>${[['/leads', 'العملاء'], ['/tasks', 'المتابعات'], ['/units', 'الوحدات'], ['/reports', 'التقارير'], ...(user.role === 'owner' ? [['/team', 'الفريق']] : []), ['/account', 'الحساب']].map(([h, t]) => `<a class="${active === h ? 'on' : ''}" href="${h}">${t}</a>`).join('')}<span class="sp"></span><span>${esc(user.name)} · ${esc(user.company_name)}</span><form method="post" action="/logout" style="margin:0"><button class="sec sm">خروج</button></form></header>` : ''}<main>${body}</main>${user ? `<div id="ih" style="display:none;position:fixed;inset-inline:12px;bottom:64px;z-index:60;max-height:calc(100vh - 110px);overflow:auto;background:#fff;border:1px solid var(--line);border-radius:14px;padding:14px;box-shadow:0 10px 30px rgba(16,32,54,.14);font-size:13px;line-height:1.8"><b style="font-size:14px">ضيف التطبيق على شاشتك</b><div style="color:var(--mut);margin:6px 0 10px">أندرويد: من قائمة المتصفح (⋮) اختار «إضافة إلى الشاشة الرئيسية».<br>آيفون: من زر المشاركة اختار «إضافة إلى الشاشة الرئيسية».</div><button class="sm" onclick="this.closest('#ih').remove();localStorage.setItem('ih','1')">تمام</button> <button class="sm sec" onclick="this.closest('#ih').remove();localStorage.setItem('ih','1')">مش دلوقتي</button></div>` : ''}
@@ -645,4 +646,4 @@ if (!process.env.VERCEL) {
   const server = http.createServer(handler);
   server.listen(PORT, '0.0.0.0', () => console.log('listening ' + PORT));
   process.on('SIGTERM', () => server.close(() => pool.end()));
-                                                                                                                                                                                                                                                                                       }
+            }
